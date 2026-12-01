@@ -46,13 +46,16 @@ struct AlbumScanView: View {
         case let .ready(unseen):
             ready(unseen: unseen, model: model)
         case let .screening(done, total):
-            progress("正在手机上筛选 \(done)/\(total)", detail: "截图、视频、重复和多人的照片不会上传。")
+            progress("正在手机上筛选 \(done)/\(total)", detail: "截图、视频、检出的多人照和人数检测失败的照片不会自动上传。也会尽量筛掉重复照片。")
         case let .uploading(done, total):
             progress("上传中 \(done)/\(total)", detail: model.ledger.lastTally.summary)
         case .nothingToSend:
             List {
                 Section {
                     Text("这次没有需要识别的照片").foregroundStyle(Color.label)
+                    if model.ledger.lastTally.skipped[.peopleCheckFailed, default: 0] > 0 {
+                        Button("重新扫描") { model.startScan() }
+                    }
                 }
                 SkipSummarySection(model: model)
             }
@@ -214,8 +217,14 @@ struct SkipSummarySection: View {
                         Button("把 \(count) 张「\(reason.label)」照片加回下次扫描") { model.bringBack(reason) }
                     }
                 }
+                let held = tally.skipped[.peopleCheckFailed, default: 0]
+                if held > 0 {
+                    Text("\(held) 张照片没能完成人数检测，未上传。下次扫描会重试。")
+                        .font(.footnote)
+                        .foregroundStyle(Color.secondaryLabel)
+                }
                 if model.visionUnavailable {
-                    Text("这台设备上有些本机检查没能运行（人数、衣物或重复照片），这些照片照常上传识别。")
+                    Text("部分衣物或重复照片检测未完成；通过人数筛选的照片仍会上传识别。")
                         .font(.footnote)
                         .foregroundStyle(Color.secondaryLabel)
                 }

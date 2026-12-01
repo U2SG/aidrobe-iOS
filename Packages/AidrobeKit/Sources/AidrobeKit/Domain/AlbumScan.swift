@@ -26,7 +26,7 @@ public enum AlbumScan {
     public static let garmentConfidence: Float = 0.2
 
     public enum SkipReason: String, Codable, CaseIterable, Sendable {
-        case duplicate, multiplePeople, screenshot, video, tooSmall, noGarment, unreadable
+        case duplicate, multiplePeople, screenshot, video, tooSmall, noGarment, unreadable, peopleCheckFailed
 
         public var label: String {
             switch self {
@@ -37,6 +37,7 @@ public enum AlbumScan {
             case .tooSmall: "太小"
             case .noGarment: "没看到衣物"
             case .unreadable: "读取失败"
+            case .peopleCheckFailed: "人数检测失败"
             }
         }
 
@@ -44,13 +45,12 @@ public enum AlbumScan {
         public var canReinclude: Bool {
             switch self {
             case .duplicate, .multiplePeople, .noGarment: true
-            case .screenshot, .video, .tooSmall, .unreadable: false
+            case .screenshot, .video, .tooSmall, .unreadable, .peopleCheckFailed: false
             }
         }
 
-        /// A photo that could not be read (an iCloud download failed) is tried
-        /// again next run instead of being marked as seen.
-        public var isTransient: Bool { self == .unreadable }
+        /// Read and screening failures can be retried, without marking the photo as seen.
+        public var isTransient: Bool { self == .unreadable || self == .peopleCheckFailed }
     }
 
     /// The photos to look at this run: not seen before, newest first. Photos the
@@ -73,6 +73,16 @@ public enum AlbumScan {
     public static func prominentPeople(boxAreas: [Double]) -> Int {
         guard let largest = boxAreas.max(), largest > 0 else { return 0 }
         return boxAreas.filter { $0 >= largest * prominentPersonShare }.count
+    }
+
+    /// Unknown people count is not a pass. Only explicitly re-included photos
+    /// bypass this gate; a failed check itself is never eligible for re-inclusion.
+    public static func peopleScreeningSkip(detectAreas: () throws -> [Double]) -> SkipReason? {
+        do {
+            return prominentPeople(boxAreas: try detectAreas()) >= 2 ? .multiplePeople : nil
+        } catch {
+            return .peopleCheckFailed
+        }
     }
 
     /// Variance of the 4-neighbour Laplacian on a grayscale image: higher is sharper.
