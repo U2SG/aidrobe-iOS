@@ -69,6 +69,35 @@ import Testing
         #expect(AlbumScan.day(of: taken, today: taken, calendar: chinese) == "2026-11-03")
     }
 
+    @Test func peopleCheckFailureDoesNotPassAndIsRetried() throws {
+        enum DetectorError: Error { case unavailable }
+        var ledger = AlbumScan.Ledger()
+        let photos = ["group-detector-failed", "single", "known-group"]
+        let passed = photos.filter { id in
+            if let reason = AlbumScan.peopleScreeningSkip(detectAreas: {
+                switch id {
+                case "group-detector-failed": throw DetectorError.unavailable
+                case "known-group": return [0.5, 0.4]
+                default: return [0.5]
+                }
+            }) {
+                ledger.skip(id, reason)
+                return false
+            }
+            return true
+        }
+        #expect(passed == ["single"])
+        #expect(ledger.lastTally.skipped[.peopleCheckFailed] == 1)
+        #expect(ledger.lastTally.skipped[.multiplePeople] == 1)
+        #expect(AlbumScan.peopleScreeningSkip { [] } == nil) // Still allow garment-only photos.
+        ledger.done("single")
+        ledger.bringBack(.peopleCheckFailed)
+        let saved = try JSONDecoder().decode(AlbumScan.Ledger.self, from: JSONEncoder().encode(ledger))
+        #expect(saved.reinclude.isEmpty)
+        #expect(AlbumScan.nextRun(newestFirst: photos, processed: saved.processed, reinclude: saved.reinclude)
+            == ["group-detector-failed"])
+    }
+
     @Test func unreadablePhotosAreRetriedNextRun() {
         var ledger = AlbumScan.Ledger()
         ledger.skip("cloud", .unreadable)

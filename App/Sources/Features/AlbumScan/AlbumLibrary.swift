@@ -22,7 +22,7 @@ struct ScreenedPhoto: Sendable {
 struct ScreeningResult: Sendable {
     var kept: [ScreenedPhoto] = []
     var skipped: [(id: String, reason: AlbumScan.SkipReason)] = []
-    /// Vision could not run (the simulator lacks some models); photos were kept unscreened.
+    /// Some clothing or duplicate checks were unavailable; the people check is required.
     var visionUnavailable = false
 }
 
@@ -166,25 +166,26 @@ enum AlbumLibrary {
     }
 
     /// People count, clothes for photos without anyone, and a feature print of
-    /// the person (or the whole photo) for near-duplicate checks. A request
-    /// Vision can't run keeps the photo: missing a check must not lose it.
+    /// the person (or the whole photo) for near-duplicate checks. If the people
+    /// check fails, leave the photo on the device for the next scan.
     private static func inspect(_ image: CGImage) -> Look {
         var look = Look()
         let handler = VNImageRequestHandler(cgImage: image)
         let humans = onCPUInSimulator(VNDetectHumanRectanglesRequest())
         humans.upperBodyOnly = false
         var people: [VNHumanObservation]?
-        do {
+        if let skip = AlbumScan.peopleScreeningSkip(detectAreas: {
             try handler.perform([humans])
-            people = humans.results ?? []
-        } catch {
-            look.visionUnavailable = true
+            let observations = humans.results ?? []
+            people = observations
+            return observations.map { Double(area($0.boundingBox)) }
+        }) {
+            look.skip = skip
+            return look
         }
         if let people {
-            let areas = people.map { Double($0.boundingBox.width * $0.boundingBox.height) }
-            let count = AlbumScan.prominentPeople(boxAreas: areas)
-            if count >= 2 { look.skip = .multiplePeople; return look }
-            if count == 0 {
+            let areas = people.map { Double(area($0.boundingBox)) }
+            if AlbumScan.prominentPeople(boxAreas: areas) == 0 {
                 let classify = onCPUInSimulator(VNClassifyImageRequest())
                 do {
                     try handler.perform([classify])
