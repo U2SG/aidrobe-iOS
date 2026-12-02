@@ -7314,11 +7314,23 @@
       "type": "array",
       "title": "Constraints",
       "default": []
+     },
+     "source": {
+      "type": "string",
+      "enum": [
+       "chip",
+       "free_text"
+      ],
+      "title": "Source"
+     },
+     "chip_id": {
+      "type": "string",
+      "title": "Chip Id"
      }
     },
     "type": "object",
     "title": "AppliedContextResponse",
-    "description": "BE#78 — echoes the context override that shaped this refresh, so FE can\nexplain why the outfit changed."
+    "description": "The override applied to this recommendation. Free text is only echoed on submission."
    },
    "ApplyImportNoteRequest": {
     "properties": {
