@@ -54,7 +54,9 @@ enum JournalDay {
     }
 
     static var today: String {
-        let parts = Calendar.current.dateComponents([.year, .month, .day], from: .now)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let parts = calendar.dateComponents([.year, .month, .day], from: .now)
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 }

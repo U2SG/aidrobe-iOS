@@ -36,7 +36,7 @@ extension Endpoints {
     }
 
     public static func askConversation(_ conversationID: String) -> Endpoint<Wire.AskConversationResponse> {
-        Endpoint(.get, "/v1/ask/conversations/\(conversationID)")
+        Endpoint(.get, "/v1/ask/conversations/\(conversationID)", headers: ["Cache-Control": "no-cache"])
     }
 
     public static func reviseStylingConstraints(

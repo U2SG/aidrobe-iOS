@@ -38,7 +38,7 @@ final class TodayModel {
 
     private(set) var phase: Phase = .loading
     private(set) var today: Wire.TodayRecommendationResponse?
-    private(set) var wornOutfitIDs: Set<String> = []
+    private(set) var wear: OutfitWearStatus
     private(set) var feedbackByOutfit: [String: FeedbackKind] = [:]
     private var wearFeedbackOutfitIDs: Set<String> = []
     private(set) var favoriteOutfitIDs: Set<String> = []
@@ -68,19 +68,22 @@ final class TodayModel {
     private let accountGeneration = AccountLocalData.generation
     private let onRevision: (Wire.StylingResponse) -> Void
     private let onFavoritesChange: () -> Void
+    private let onWearChange: () -> Void
     private var loadID = UUID()
     private var mutationID = UUID()
-    private var actionRecommendationDate: String?
 
     init(
         api: APIClient, wardrobe: WardrobeStore,
         onRevision: @escaping (Wire.StylingResponse) -> Void = { _ in },
-        onFavoritesChange: @escaping () -> Void = {}
+        onFavoritesChange: @escaping () -> Void = {}, onWearChange: @escaping () -> Void = {},
+        pendingWear: OutfitWearStatus.PendingActions = .init()
     ) {
         self.api = api
         self.wardrobe = wardrobe
         self.onRevision = onRevision
         self.onFavoritesChange = onFavoritesChange
+        self.onWearChange = onWearChange
+        self.wear = OutfitWearStatus(pending: pendingWear)
     }
 
     var outfits: [Wire.OutfitResponse] { today?.outfits ?? [] }
@@ -176,16 +179,27 @@ final class TodayModel {
             today.appliedContext, submittedChip: submittedChip, submittedText: submittedText
         )
         needsLatestVersion = false
-        wornOutfitIDs = wornLedger.outfits(on: today.recommendationDate)
+        displayWear(today.outfits ?? [], date: today.recommendationDate,
+                    surface: today.mode == "tomorrow" ? .tomorrowPreview : .today)
         favoriteOutfitIDs = Set(today.outfits?.filter { $0.isFavorited == true }.map(\.outfitId) ?? [])
     }
 
     /// Ask reuses the same outfit actions without manufacturing a Today response.
     func syncOutfit(_ outfit: Wire.OutfitResponse, recommendationDate: String? = nil) {
         syncFavorite(outfit)
-        actionRecommendationDate = recommendationDate
-        if let recommendationDate { wornOutfitIDs = wornLedger.outfits(on: recommendationDate) }
+        if today == nil { displayWear([outfit], date: recommendationDate) }
         needsLatestVersion = false
+    }
+
+    private func displayWear(_ outfits: [Wire.OutfitResponse], date: String?, surface: OutfitWearStatus.Surface = .adoptedOutfit) {
+        wear.display(
+            outfits, on: date, surface: surface, deviceDay: JournalDay.today,
+            locallyWorn: date.map { wornLedger.outfits(on: $0) } ?? []
+        )
+    }
+
+    func clearOutfitWear() {
+        displayWear([], date: nil)
     }
 
     func syncFavorite(_ outfit: Wire.OutfitResponse) {
@@ -331,14 +345,25 @@ final class TodayModel {
 
     // MARK: Actions
 
-    func markWorn(_ outfit: Wire.OutfitResponse) async {
+    func markWorn(_ outfitID: String, on displayedDay: String?) async {
+        guard !isRefreshing, !isRevising, !needsLatestVersion, accountGeneration == AccountLocalData.generation,
+              let action = wear.begin(outfitID, displayedDay: displayedDay, deviceDay: JournalDay.today) else { return }
         do {
-            _ = try await api.send(Endpoints.markWorn(outfitID: outfit.outfitId))
+            let receipt = try await api.send(Endpoints.markWorn(outfitID: action.outfitID))
             guard accountGeneration == AccountLocalData.generation else { return }
-            wornOutfitIDs.insert(outfit.outfitId)
-            if let day = today?.recommendationDate ?? actionRecommendationDate { wornLedger.record(outfit.outfitId, on: day) }
+            let day = wear.finish(action, receipt: receipt, deviceDay: JournalDay.today)
+            guard receipt.success else {
+                if wear.displays(action, deviceDay: JournalDay.today) { notice = "没能记录穿着，请再试一次" }
+                return
+            }
+            if let day { wornLedger.record(action.outfitID, on: day) }
+            loadID = UUID()
+            onWearChange()
             await wardrobe.load()
         } catch {
+            guard accountGeneration == AccountLocalData.generation else { return }
+            _ = wear.finish(action, receipt: nil, deviceDay: JournalDay.today)
+            guard !Task.isCancelled, wear.displays(action, deviceDay: JournalDay.today) else { return }
             notice = userMessage(for: error)
         }
     }
@@ -403,9 +428,7 @@ final class TodayModel {
     }
 }
 
-/// Remembers which outfits were worn on the current recommendation day so the
-/// page still says so after a relaunch (the recommendation payload doesn't).
-/// Keyed by the server's `recommendation_date`, never the device's idea of today.
+/// Compatibility for responses from servers that omit the dated outfit wear state.
 @MainActor
 private struct WornLedger {
     private static let key = AccountLocalData.wornTodayKey
@@ -416,6 +439,10 @@ private struct WornLedger {
     }
 
     func record(_ outfitID: String, on day: String) {
-        UserDefaults.standard.set([day: Array(outfits(on: day).union([outfitID]))], forKey: Self.key)
+        var stored = UserDefaults.standard.dictionary(forKey: Self.key) as? [String: [String]] ?? [:]
+        // Keep the newest action day even when an older request finishes later.
+        if let latest = stored.keys.max(), latest > day { return }
+        stored = [day: Array(Set(stored[day] ?? []).union([outfitID]))]
+        UserDefaults.standard.set(stored, forKey: Self.key)
     }
 }

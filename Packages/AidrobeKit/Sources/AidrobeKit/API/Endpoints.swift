@@ -5,7 +5,8 @@ public enum Endpoints {
     // MARK: Today
 
     public static func today() -> Endpoint<Wire.TodayRecommendationResponse> {
-        Endpoint(.get, "/v1/recommendations/today", timeout: Endpoint<Wire.TodayRecommendationResponse>.slowTimeout)
+        Endpoint(.get, "/v1/recommendations/today", timeout: Endpoint<Wire.TodayRecommendationResponse>.slowTimeout,
+                 headers: ["Cache-Control": "no-cache"])
     }
 
     public static func generateOutfitImage(_ outfitID: String) -> Endpoint<Wire.OutfitVisualAssetResponse> {
@@ -22,7 +23,7 @@ public enum Endpoints {
         Endpoint(.get, "/v1/outfit-visual-assets/\(assetID)")
     }
 
-    public static func markWorn(outfitID: String, wornDate: String? = nil) throws -> Endpoint<EmptyResponse> {
+    public static func markWorn(outfitID: String, wornDate: String? = nil) throws -> Endpoint<Wire.WearOutfitResponse> {
         try Endpoint(
             .post,
             "/v1/recommendations/outfits/\(outfitID)/wear",

@@ -43,7 +43,8 @@ struct TodayView: View {
             if model == nil {
                 model = TodayModel(
                     api: app.api, wardrobe: app.wardrobe,
-                    onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange
+                    onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange,
+                    onWearChange: app.outfitActionsDidChange, pendingWear: app.pendingWear
                 )
             }
             await model?.load()
@@ -115,7 +116,7 @@ private struct TodayPage: View {
         model.outfits.first { $0.outfitId == currentID } ?? model.outfits[0]
     }
 
-    private var isWorn: Bool { model.wornOutfitIDs.contains(outfit.outfitId) }
+    private var isWorn: Bool { model.wear.isWorn(outfit.outfitId, deviceDay: JournalDay.today) }
 
     var body: some View {
         // A refresh can come back empty; the parent swaps this page out, but
@@ -160,7 +161,7 @@ private struct TodayPage: View {
         .sheet(item: $shareDraft) { draft in
             OutfitShareSheet(draft: draft)
         }
-        .sensoryFeedback(.success, trigger: model.wornOutfitIDs)
+        .sensoryFeedback(.success, trigger: model.wear.wornIDs)
         .sensoryFeedback(.selection, trigger: currentID)
         .onChange(of: model.revisedOutfitID) { currentID = model.revisedOutfitID }
     }
@@ -391,7 +392,8 @@ private struct TodayPage: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.needsLatestVersion || model.isRevising || model.isRefreshing)
+                    .disabled(model.needsLatestVersion || model.isRevising || model.isRefreshing ||
+                              !model.wear.canMark(outfit.outfitId, deviceDay: JournalDay.today))
                     Divider().overlay(Color.separator)
                 }
             }
@@ -459,6 +461,8 @@ private struct TodayPage: View {
 
     private var actionBar: some View {
         let refreshLabel = model.outfits.count > 1 ? "换一套" : "重新搭"
+        let shownID = outfit.outfitId
+        let shownDay = model.today?.recommendationDate
         return GlassEffectContainer(spacing: Spacing.tight) {
             HStack(spacing: Spacing.tight) {
                 Button {
@@ -489,7 +493,7 @@ private struct TodayPage: View {
                     .buttonStyle(.glass)
                 } else {
                     Button {
-                        Task { await model.markWorn(outfit) }
+                        Task { await model.markWorn(shownID, on: shownDay) }
                     } label: {
                         Text("今天穿了这套").fontWeight(.semibold).frame(maxWidth: .infinity)
                     }
