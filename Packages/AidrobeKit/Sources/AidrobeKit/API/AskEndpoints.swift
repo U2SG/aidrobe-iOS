@@ -31,8 +31,10 @@ extension Endpoints {
     }
 
     /// Newest first.
-    public static func askHistory(limit: Int = 20) -> Endpoint<[Wire.AskHistoryItem]> {
-        Endpoint(.get, "/v1/ask/history", query: [URLQueryItem(name: "limit", value: "\(limit)")])
+    public static func askHistory(limit: Int = 20, query: String? = nil) -> Endpoint<[Wire.AskHistoryItem]> {
+        var parameters = [URLQueryItem(name: "limit", value: "\(limit)")]
+        if let query { parameters.append(URLQueryItem(name: "q", value: query)) }
+        return Endpoint(.get, "/v1/ask/history", query: parameters)
     }
 
     public static func askConversation(_ conversationID: String) -> Endpoint<Wire.AskConversationResponse> {

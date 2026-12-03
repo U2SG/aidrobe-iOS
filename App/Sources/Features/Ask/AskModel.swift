@@ -63,7 +63,6 @@ final class AskModel {
     }
 
     private(set) var entries: [Entry] = []
-    private(set) var history: [Wire.AskHistoryItem] = []
     private(set) var styling: Wire.StylingResponse?
     private(set) var designBrief: Wire.DesignBrief?
     private(set) var baseOutfit: Wire.OutfitResponse?
@@ -155,7 +154,11 @@ final class AskModel {
         return entries.first?.id
     }
 
-    var earlier: [Wire.AskHistoryItem] {
+    func loadHistory(matching query: String?) async throws -> [Wire.AskHistoryItem] {
+        guard accountGeneration == AccountLocalData.generation else { throw CancellationError() }
+        let history = try await api.send(Endpoints.askHistory(query: query))
+        guard accountGeneration == AccountLocalData.generation else { throw CancellationError() }
+        if query != nil { return history }
         let shown = Set(entries.compactMap { entry -> String? in
             if case let .answered(sessionID, _, _) = entry.state { sessionID } else { nil }
         })
@@ -165,9 +168,7 @@ final class AskModel {
     func load() async {
         guard !isBusy, accountGeneration == AccountLocalData.generation else { return }
         let expectedEpoch = epoch
-        async let wardrobeLoad: Void = wardrobe.items.isEmpty ? wardrobe.load() : ()
-        if let loaded = try? await api.send(Endpoints.askHistory()), isCurrent(expectedEpoch) { history = loaded }
-        await wardrobeLoad
+        if wardrobe.items.isEmpty { await wardrobe.load() }
         guard isCurrent(expectedEpoch), !isBusy, !Task.isCancelled else { return }
         if baseOutfit != nil || inspiration != nil, conversationID == nil { return }
         if let saved = bookmark?.conversationID, saved != conversationID || entries.isEmpty {

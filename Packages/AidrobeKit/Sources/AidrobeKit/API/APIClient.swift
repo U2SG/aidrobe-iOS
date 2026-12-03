@@ -112,7 +112,13 @@ public actor APIClient {
             url: environment.apiBaseURL.appending(path: endpoint.path),
             resolvingAgainstBaseURL: false
         )
-        if !endpoint.query.isEmpty { components?.queryItems = endpoint.query }
+        if !endpoint.query.isEmpty {
+            components?.queryItems = endpoint.query
+            // FastAPI's query decoder treats an unescaped plus as a space.
+            if let query = components?.percentEncodedQuery {
+                components?.percentEncodedQuery = query.replacingOccurrences(of: "+", with: "%2B")
+            }
+        }
         guard let url = components?.url else { throw APIError.decoding("invalid URL for \(endpoint.path)") }
 
         var request = URLRequest(url: url, timeoutInterval: endpoint.timeout)

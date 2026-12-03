@@ -138,6 +138,19 @@ private func makeClient(
     }
 }
 
+@Test func askHistorySearchEncodesLiteralQuery() async throws {
+    let (client, transport, _) = makeClient { _ in (200, "[]") }
+    _ = try await client.send(Endpoints.askHistory())
+    let term = "羊毛+棉 100%_"
+    _ = try await client.send(Endpoints.askHistory(query: term))
+    let urls = try transport.requests.map { try #require($0.url) }
+    #expect(urls.map { $0.path() } == ["/v1/ask/history", "/v1/ask/history"])
+    #expect(urls[0].query() == "limit=20")
+    #expect(urls[1].query()?.contains("%2B") == true)
+    let items = URLComponents(url: urls[1], resolvingAgainstBaseURL: false)?.queryItems
+    #expect(items == [URLQueryItem(name: "limit", value: "20"), URLQueryItem(name: "q", value: term)])
+}
+
 @Suite struct RefreshTests {
     private static let tokensBody = #"{"code":0,"message":"ok","data":{"user_id":"u","access_token":"A2","refresh_token":"R2","token_type":"bearer","expires_in":3600}}"#
 
