@@ -23,6 +23,7 @@ jobs:
       - name: Metal toolchain (the weather light is a shader)
         run: xcodebuild -downloadComponent MetalToolchain
       - name: Build app and run app-hosted tests (simulator)
+        id: simulator
         run: |
           # Keep the log short, but always show compiler errors: the tail alone
           # ends in linker noise and hides which line failed.
@@ -35,6 +36,7 @@ jobs:
           xcodebuild test \
             -project Aidrobe.xcodeproj -scheme Aidrobe \
             -destination "platform=iOS Simulator,id=$simulator_id" \
+            -resultBundlePath "$RUNNER_TEMP/AidrobeAppTests.xcresult" \
             -skipPackagePluginValidation \
             -parallel-testing-enabled NO -only-testing:AidrobeAppTests \
             CODE_SIGNING_ALLOWED=NO > build.log 2>&1 || {
@@ -43,6 +45,16 @@ jobs:
               exit 1
             }
           tail -n 5 build.log
+      - name: Report app-hosted test cases
+        if: ${{ !cancelled() && steps.simulator.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/AidrobeAppTests.xcresult" |
+            jq -er '
+              [.. | objects | select(.nodeType == "Test Case")] |
+              if length == 0 then error("No app-hosted test cases ran")
+              else .[] | "- \(.result) \(.nodeIdentifier // .name)" end
+            ' | tee -a "$GITHUB_STEP_SUMMARY"
 
   contracts:
     name: Contract snapshot matches backend
