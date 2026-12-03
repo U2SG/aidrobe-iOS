@@ -438,3 +438,97 @@ final class WalkthroughTests: XCTestCase {
     }
 }
 
+/// Measures cold app processes with persistent simulator storage. The interval
+/// includes XCTest launch, idle synchronization and accessibility-query overhead.
+@MainActor
+final class TodayInteractionTests: XCTestCase {
+    private struct Sample: Decodable {
+        let sampleId: String
+        let outfitId: String
+        let wearCount: Int
+        let wornOutfitId: String?
+    }
+
+    func testColdLaunchToFirstActionableWearButton() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TODAY_INTERACTION_PROFILE"] == "1",
+                          "Set TEST_RUNNER_TODAY_INTERACTION_PROFILE=1 for the loopback benchmark")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-aidrobe.onboarding.completed", "YES"]
+        defer { app.terminate() }
+
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.calendar = Calendar(identifier: .gregorian)
+        day.timeZone = .autoupdatingCurrent
+        day.dateFormat = "yyyy-MM-dd"
+
+        // Alternate the two conditions. IDs 0 and 1 warm each condition.
+        for index in 0..<22 {
+            for mode in ["normal", "delayed"] {
+                let id = "\(mode)-\(index)"
+                app.terminate()
+                XCTAssertTrue(app.wait(for: .notRunning, timeout: 10), "Previous process still running for \(id)")
+                let sample = try await request(id, method: "POST", body: ["mode": mode, "day": day.string(from: .now)])
+                XCTAssertEqual(sample.wearCount, 0, id)
+
+                let start = DispatchTime.now().uptimeNanoseconds
+                app.launch()
+                let button = app.buttons["today.markWorn"]
+                let ready = try await firstActionableTime(button, sampleID: id)
+                let milliseconds = Double(ready - start) / 1_000_000
+                _ = try await request("\(id)/ready", method: "POST", body: ["launch_to_ready_ms": milliseconds])
+                button.tap()
+
+                let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                var state = try await request(id)
+                while state.wearCount == 0 && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                    state = try await request(id)
+                }
+                XCTAssertEqual(state.wearCount, 1, "Expected one real wear POST for \(id)")
+                XCTAssertEqual(state.wornOutfitId, sample.outfitId, "Wear was recorded for the wrong outfit in \(id)")
+                // The fixture also waits for the pending wardrobe response and
+                // validates its own event sequence before it writes this sample.
+                let finished = try await request("\(id)/finish", method: "POST")
+                XCTAssertEqual(finished.sampleId, id)
+                XCTAssertEqual(finished.wearCount, 1, id)
+                XCTAssertEqual(finished.wornOutfitId, sample.outfitId, id)
+            }
+        }
+    }
+
+    private func firstActionableTime(_ button: XCUIElement, sampleID: String) async throws -> UInt64 {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        repeat {
+            if button.exists && button.isEnabled && button.isHittable {
+                return DispatchTime.now().uptimeNanoseconds
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        throw NSError(domain: "TodayInteraction", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "today.markWorn did not become enabled and hittable for \(sampleID)",
+        ])
+    }
+
+    private func request(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Sample {
+        let url = URL(string: "http://localhost:8000/samples/\(path)")!
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.httpMethod = method
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        guard (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "TodayInteractionFixture", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "\(method) \(url.path): HTTP \(http.statusCode) \(String(decoding: data, as: UTF8.self))",
+            ])
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Sample.self, from: data)
+    }
+}
+

@@ -1,0 +1,117 @@
+name: Today first interaction
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: "Baseline commit (defaults to Today before progressive wardrobe loading)"
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/today-interaction.yml'
+      - 'scripts/today-interaction-fixture.py'
+      - 'scripts/summarize-today-ui-profile.py'
+      - 'App/UITests/WalkthroughTests.swift'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: today-interaction-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: macos-26
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Prepare both app versions and one simulator
+        env:
+          REQUESTED_BASE: ${{ inputs.baseline }}
+        run: |
+          set -eu
+          export OUT="$RUNNER_TEMP/today-interaction"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          mkdir -p "$OUT"
+          base_sha=f5449cffb4a03bfd8c43a32cdadc549bcc95623f
+          if [[ -n "$REQUESTED_BASE" ]]; then
+            base_sha=$(git rev-parse --verify --end-of-options "$REQUESTED_BASE^{commit}")
+          fi
+          git worktree add --detach "$RUNNER_TEMP/today-base" "$base_sha"
+          cp App/UITests/WalkthroughTests.swift "$RUNNER_TEMP/today-base/App/UITests/"
+          sw_vers > "$OUT/environment.txt"
+          xcodebuild -version >> "$OUT/environment.txt"
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/available-simulators.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          devices = json.loads((Path(os.environ["RUNNER_TEMP"]) / "available-simulators.json").read_text())["devices"]
+          runtime, device = next((r, d) for r, ds in devices.items() if ".iOS-26-" in r
+                                 for d in ds if d["name"].startswith("iPhone"))
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"SIMULATOR_ID={device['udid']}", file=env)
+          with (Path(os.environ["OUT"]) / "environment.txt").open("a") as out:
+              print(runtime, device["name"], device["udid"], file=out)
+          PY
+          echo "base=$base_sha" >> "$OUT/environment.txt"
+          echo "head=$(git rev-parse HEAD)" >> "$OUT/environment.txt"
+      - name: Run the two versions on the same simulator
+        env:
+          TEST_RUNNER_TODAY_INTERACTION_PROFILE: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          selector=AidrobeUITests/TodayInteractionTests/testColdLaunchToFirstActionableWearButton
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+          for version in base head; do
+            if xcrun simctl get_app_container "$SIMULATOR_ID" app.aidrobe.ios >/dev/null 2>&1; then
+              xcrun simctl uninstall "$SIMULATOR_ID" app.aidrobe.ios
+            fi
+            dir="$GITHUB_WORKSPACE"
+            if [[ "$version" == base ]]; then dir="$RUNNER_TEMP/today-base"; fi
+            python3 -u scripts/today-interaction-fixture.py --port 8000 --delay-ms 3000 \
+              --output "$OUT/$version.jsonl" --events "$OUT/$version-events.jsonl" > "$OUT/$version-fixture.log" 2>&1 &
+            fixture_pid=$!
+            trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+            for _ in {1..30}; do
+              kill -0 "$fixture_pid"
+              if curl -fsS http://localhost:8000/health > /dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            curl -fsS http://localhost:8000/health > /dev/null
+            xcodebuild test -project "$dir/Aidrobe.xcodeproj" -scheme Walkthrough -configuration Debug \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -parallel-testing-enabled NO \
+              -derivedDataPath "$RUNNER_TEMP/today-build-$version" -resultBundlePath "$RUNNER_TEMP/today-$version.xcresult" \
+              -skipPackagePluginValidation -only-testing:"$selector" -test-timeouts-enabled YES \
+              -default-test-execution-time-allowance 1800 -maximum-test-execution-time-allowance 1800 \
+              CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/today-$version.log" 2>&1 || {
+                rg 'error:|failed|timed out|XCTAssert|XCTFail' "$RUNNER_TEMP/today-$version.log" | tail -n 40 || true
+                tail -n 20 "$RUNNER_TEMP/today-$version.log"
+                tail -n 12 "$OUT/$version-fixture.log"
+                exit 1
+              }
+            xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/today-$version.xcresult" \
+              > "$OUT/$version-tests.json"
+            jq -e '[.. | objects | select(.nodeType == "Test Case") | .result] == ["Passed"]' \
+              "$OUT/$version-tests.json"
+            kill "$fixture_pid"
+            wait "$fixture_pid" || true
+            trap - EXIT
+          done
+      - name: Compare verified wear interactions
+        run: |
+          python3 scripts/summarize-today-ui-profile.py --base "$OUT/base.jsonl" --head "$OUT/head.jsonl" \
+            --output "$OUT/report.md"
+          cat "$OUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' "$OUT/environment.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: today-first-interaction
+          path: ${{ runner.temp }}/today-interaction/
