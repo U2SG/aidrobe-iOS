@@ -96,7 +96,7 @@ final class AskModel {
     init(
         api: APIClient, wardrobe: WardrobeStore, bookmark: ConversationBookmark? = nil,
         onRevision: @escaping (Wire.StylingResponse) -> Void = { _ in },
-        onFavoritesChange: @escaping () -> Void = {}, onWearChange: @escaping () -> Void = {},
+        onFavoritesChange: @escaping () -> Void = {}, onWearChange: @escaping (Task<Void, Never>) -> Void = { _ in },
         pendingWear: OutfitWearStatus.PendingActions = .init()
     ) {
         self.api = api
@@ -162,10 +162,11 @@ final class AskModel {
         return history.filter { !shown.contains($0.askSessionId) && !($0.answer ?? "").isEmpty }
     }
 
-    func load() async {
+    func load(for change: OutfitChange? = nil) async {
         guard !isBusy, accountGeneration == AccountLocalData.generation else { return }
         let expectedEpoch = epoch
-        async let wardrobeLoad: Void = wardrobe.items.isEmpty ? wardrobe.load() : ()
+        let needsWardrobe = change?.wardrobeRefresh != nil || wardrobe.items.isEmpty
+        async let wardrobeLoad: Void = needsWardrobe ? wardrobe.load(for: change) : ()
         if let loaded = try? await api.send(Endpoints.askHistory()), isCurrent(expectedEpoch) { history = loaded }
         await wardrobeLoad
         guard isCurrent(expectedEpoch), !isBusy, !Task.isCancelled else { return }

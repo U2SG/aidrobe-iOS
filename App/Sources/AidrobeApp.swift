@@ -21,6 +21,13 @@ struct AidrobeApp: App {
     }
 }
 
+/// A wear receipt already owns a fresh wardrobe read. Both tabs can await that
+/// read even if SwiftUI delivers the change after pagination has finished.
+struct OutfitChange {
+    let id = UUID()
+    var wardrobeRefresh: Task<Void, Never>?
+}
+
 /// App-wide session state. The navigation gate is the onboarding flag; any
 /// expired or deactivated session also returns the user to Welcome.
 @MainActor
@@ -36,9 +43,9 @@ final class AppModel {
     }
 
     private(set) var sessionNotice: String?
-    private(set) var stylingChange = UUID()
+    private(set) var stylingChange = OutfitChange()
     private(set) var askNavigationChange = UUID()
-    private(set) var todayChange = UUID()
+    private(set) var todayChange = OutfitChange()
     private(set) var favoritesChange = UUID()
     private(set) var pendingWear = OutfitWearStatus.PendingActions()
     var selectedTab: AppTab = .today
@@ -62,8 +69,8 @@ final class AppModel {
 
     func stylingDidChange(_ styling: Wire.StylingResponse) {
         conversationBookmark?.save(styling.conversationId)
-        stylingChange = UUID()
-        if styling.status == .adopted { todayChange = UUID() }
+        stylingChange = OutfitChange()
+        if styling.status == .adopted { todayChange = OutfitChange() }
     }
 
     func favoritesDidChange() {
@@ -72,8 +79,14 @@ final class AppModel {
     }
 
     func outfitActionsDidChange() {
-        todayChange = UUID()
-        stylingChange = UUID()
+        todayChange = OutfitChange()
+        stylingChange = OutfitChange()
+    }
+
+    func wearDidChange(_ wardrobeRefresh: Task<Void, Never>) {
+        let change = OutfitChange(wardrobeRefresh: wardrobeRefresh)
+        todayChange = change
+        stylingChange = change
     }
 
     func discussOutfit(_ outfit: Wire.OutfitResponse) {
@@ -99,7 +112,7 @@ final class AppModel {
 
     private func openAsk() {
         askNavigationChange = UUID()
-        stylingChange = UUID()
+        stylingChange = OutfitChange()
         selectedTab = .ask
     }
 
@@ -127,14 +140,17 @@ final class AppModel {
 
     private static let onboardingKey = "aidrobe.onboarding.completed"
 
-    init(environment: AppEnvironment = .current) {
-        let tokens = TokenStore(store: KeychainStore())
+    init(
+        environment: AppEnvironment = .current,
+        tokens: TokenStore = TokenStore(store: KeychainStore()),
+        transport: any HTTPTransport = URLSessionTransport()
+    ) {
         self.environment = environment
         self.tokens = tokens
         self.onboardingCompleted = UserDefaults.standard.bool(forKey: Self.onboardingKey)
 
         let relay = SessionRelay()
-        self.api = APIClient(environment: environment, tokens: tokens) { event in
+        self.api = APIClient(environment: environment, tokens: tokens, transport: transport) { event in
             let generation = tokens.generation
             Task { @MainActor in
                 guard tokens.generation == generation, tokens.tokens == nil else { return }
@@ -163,6 +179,7 @@ final class AppModel {
         tokens.clear()
         wardrobe.reset()
         AccountLocalData.clear()
+        outfitActionsDidChange()
         pendingWear = .init()
         outfitToDiscuss = nil
         inspirationToDiscuss = nil

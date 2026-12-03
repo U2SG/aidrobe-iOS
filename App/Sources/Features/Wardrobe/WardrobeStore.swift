@@ -50,12 +50,33 @@ final class WardrobeStore {
         (item.originalImageUrl ?? item.coverImageUrl).flatMap(URL.init(string:))
     }
 
-    func load() async {
-        let requestID = UUID()
-        loadID = requestID
-        defer { if loadID == requestID { loadID = nil } }
+    func load(for change: OutfitChange? = nil) async {
+        if let refresh = change?.wardrobeRefresh {
+            await refresh.value
+            return
+        }
+        guard !Task.isCancelled else { return }
+        await readPages(requestID: beginLoad(), generation: AccountLocalData.generation)
+    }
+
+    func refreshAfterWear() -> Task<Void, Never> {
+        // Invalidate any pre-write snapshot before notifying Today or Ask. A view's
+        // task may be replaced while this authoritative post-write read is running.
+        let requestID = beginLoad()
         let generation = AccountLocalData.generation
+        return Task { await readPages(requestID: requestID, generation: generation) }
+    }
+
+    private func beginLoad() -> UUID {
+        let id = UUID()
+        loadID = id
         if items.isEmpty { phase = .loading }
+        return id
+    }
+
+    private func readPages(requestID: UUID, generation: UUID) async {
+        defer { if loadID == requestID { loadID = nil } }
+        guard requestID == loadID, generation == AccountLocalData.generation else { return }
         do {
             // Every screen treats a missing id as "no longer in the wardrobe", so
             // the store must hold all of it, not just the first page.

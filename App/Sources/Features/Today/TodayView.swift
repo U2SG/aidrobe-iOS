@@ -5,9 +5,11 @@ import SwiftUI
 /// user's own garments, why it was chosen, and a single decision to make.
 struct TodayView: View {
     @Environment(AppModel.self) private var app
+    @State private var handledChangeID: UUID?
     @State private var model: TodayModel?
 
     var body: some View {
+        let change = app.todayChange
         // ZStack, not Group: with no model yet a Group is empty and its
         // modifiers (including the task that creates the model) attach to nothing.
         ZStack {
@@ -39,15 +41,18 @@ struct TodayView: View {
             if let sky = model?.sky { WeatherLight(visual: sky) }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .task(id: app.todayChange) {
+        .task(id: change.id) {
+            // Returning to the tab with the same change is a new appearance.
+            let reload = handledChangeID == change.id ? nil : change
+            handledChangeID = change.id
             if model == nil {
                 model = TodayModel(
                     api: app.api, wardrobe: app.wardrobe,
                     onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange,
-                    onWearChange: app.outfitActionsDidChange, pendingWear: app.pendingWear
+                    onWearChange: app.wearDidChange, pendingWear: app.pendingWear
                 )
             }
-            await model?.load()
+            await model?.load(for: reload)
         }
     }
 }

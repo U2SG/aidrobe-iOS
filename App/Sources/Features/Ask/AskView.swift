@@ -7,6 +7,7 @@ import SwiftUI
 /// entries (purchase check, packing).
 struct AskView<Tools: View>: View {
     @Environment(AppModel.self) private var app
+    @State private var handledChangeID: UUID?
     @State private var model: AskModel?
     @State private var draft = ""
     @State private var tripSource: PackingDesignSource?
@@ -34,6 +35,7 @@ struct AskView<Tools: View>: View {
     private let suggestions = ["今天降温了，怎么穿", "周五面试穿什么", "哪些衣服很久没穿了", "周末出门两天带什么"]
 
     var body: some View {
+        let change = app.stylingChange
         // ZStack, not Group: the task that creates the model must attach to something.
         ZStack {
             if let model { page(model) }
@@ -91,12 +93,15 @@ struct AskView<Tools: View>: View {
                 }
             }
         }
-        .task(id: app.stylingChange) {
+        .task(id: change.id) {
+            // Returning to the tab with the same change is a new appearance.
+            let reload = handledChangeID == change.id ? nil : change
+            handledChangeID = change.id
             if model == nil {
                 model = AskModel(
                     api: app.api, wardrobe: app.wardrobe, bookmark: app.conversationBookmark,
                     onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange,
-                    onWearChange: app.outfitActionsDidChange, pendingWear: app.pendingWear
+                    onWearChange: app.wearDidChange, pendingWear: app.pendingWear
                 )
             }
             if let conversationID = app.conversationToDiscuss {
@@ -115,7 +120,7 @@ struct AskView<Tools: View>: View {
                 model?.beginDesign(from: outfit)
                 app.outfitToDiscuss = nil
             }
-            await model?.load()
+            await model?.load(for: reload)
         }
         .task { await app.loadPreferencesIfNeeded() }
     }

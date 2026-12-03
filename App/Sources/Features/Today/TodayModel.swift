@@ -68,14 +68,14 @@ final class TodayModel {
     private let accountGeneration = AccountLocalData.generation
     private let onRevision: (Wire.StylingResponse) -> Void
     private let onFavoritesChange: () -> Void
-    private let onWearChange: () -> Void
+    private let onWearChange: (Task<Void, Never>) -> Void
     private var loadID = UUID()
     private var mutationID = UUID()
 
     init(
         api: APIClient, wardrobe: WardrobeStore,
         onRevision: @escaping (Wire.StylingResponse) -> Void = { _ in },
-        onFavoritesChange: @escaping () -> Void = {}, onWearChange: @escaping () -> Void = {},
+        onFavoritesChange: @escaping () -> Void = {}, onWearChange: @escaping (Task<Void, Never>) -> Void = { _ in },
         pendingWear: OutfitWearStatus.PendingActions = .init()
     ) {
         self.api = api
@@ -128,13 +128,13 @@ final class TodayModel {
         return WeatherVisual(weather)
     }
 
-    func load() async {
+    func load(for change: OutfitChange? = nil) async {
         guard !isRefreshing, !isRevising, accountGeneration == AccountLocalData.generation else { return }
         let requestID = UUID()
         loadID = requestID
         let mutation = mutationID
         if today == nil { phase = .loading }
-        async let wardrobeDetails: Void = wardrobe.load()
+        async let wardrobeDetails: Void = wardrobe.load(for: change)
         do {
             let today = try await api.send(Endpoints.today())
             guard !Task.isCancelled, loadID == requestID, mutationID == mutation,
@@ -376,8 +376,9 @@ final class TodayModel {
             }
             if let day { wornLedger.setWorn(worn, for: action.outfitID, on: day) }
             loadID = UUID()
-            onWearChange()
-            await wardrobe.load()
+            let refresh = wardrobe.refreshAfterWear()
+            onWearChange(refresh)
+            await refresh.value
         } catch {
             guard accountGeneration == AccountLocalData.generation else { return }
             _ = wear.finish(action, receipt: nil, deviceDay: JournalDay.today)
