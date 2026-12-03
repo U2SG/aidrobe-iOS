@@ -66,6 +66,7 @@ final class TodayModel {
     private let wardrobe: WardrobeStore
     private let wornLedger = WornLedger()
     private let accountGeneration = AccountLocalData.generation
+    private let sessionGeneration: UUID
     private let onRevision: (Wire.StylingResponse) -> Void
     private let onFavoritesChange: () -> Void
     private let onWearChange: (Task<Void, Never>) -> Void
@@ -79,6 +80,7 @@ final class TodayModel {
         pendingWear: OutfitWearStatus.PendingActions = .init()
     ) {
         self.api = api
+        sessionGeneration = api.sessionGeneration
         self.wardrobe = wardrobe
         self.onRevision = onRevision
         self.onFavoritesChange = onFavoritesChange
@@ -362,10 +364,10 @@ final class TodayModel {
             let success: Bool
             let wornDate: String?
             if worn {
-                let receipt = try await api.send(Endpoints.markWorn(outfitID: action.outfitID))
+                let receipt = try await api.send(Endpoints.markWorn(outfitID: action.outfitID), forSession: sessionGeneration)
                 (success, wornDate) = (receipt.success, receipt.wornDate)
             } else {
-                let receipt = try await api.send(Endpoints.undoWear(outfitID: action.outfitID, wornDate: action.day))
+                let receipt = try await api.send(Endpoints.undoWear(outfitID: action.outfitID, wornDate: action.day), forSession: sessionGeneration)
                 (success, wornDate) = (receipt.success, receipt.wornDate)
             }
             guard accountGeneration == AccountLocalData.generation else { return }
@@ -376,7 +378,7 @@ final class TodayModel {
             }
             if let day { wornLedger.setWorn(worn, for: action.outfitID, on: day) }
             loadID = UUID()
-            let refresh = wardrobe.refreshAfterWear()
+            let refresh = wardrobe.refreshAfterWear(forSession: sessionGeneration)
             onWearChange(refresh)
             await refresh.value
         } catch {

@@ -64,8 +64,12 @@ public actor APIClient {
         correlationID = id
     }
 
-    public func send<Response>(_ endpoint: Endpoint<Response>) async throws -> Response {
+    /// Login and logout advance the generation. Rotating an access token does not.
+    public nonisolated var sessionGeneration: UUID { tokens.generation }
+
+    public func send<Response>(_ endpoint: Endpoint<Response>, forSession expected: UUID? = nil) async throws -> Response {
         let session = tokens.snapshot
+        if let expected, session.generation != expected { throw CancellationError() }
         let (data, response) = try await perform(endpoint, accessToken: session.tokens?.accessToken)
         try requireSession(session)
 

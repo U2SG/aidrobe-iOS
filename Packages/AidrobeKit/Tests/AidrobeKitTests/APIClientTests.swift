@@ -112,6 +112,23 @@ private func makeClient(
 }
 
 @Suite struct AuthHeaderTests {
+    @Test(arguments: [HTTPMethod.get, .post, .delete])
+    func workQueuedBeforeAccountSwitchCannotUseNewCredentials(_ method: HTTPMethod) async throws {
+        let (client, transport, tokens) = makeClient(tokens: .init(accessToken: "A", refreshToken: nil)) { _ in
+            (200, #"{"item_id":"B"}"#)
+        }
+        let owner = client.sessionGeneration
+        tokens.clear()
+        tokens.save(.init(accessToken: "B", refreshToken: nil))
+        await #expect(throws: CancellationError.self) {
+            try await client.send(Endpoint<Item>(method, "/v1/x"), forSession: owner)
+        }
+        #expect(transport.requests.isEmpty)
+        let item = try await client.send(Endpoint<Item>(.get, "/v1/x"), forSession: client.sessionGeneration)
+        #expect(item.itemId == "B")
+        #expect(transport.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer B")
+    }
+
     @Test func devUserHeaderWithoutToken() async throws {
         let (client, transport, _) = makeClient { _ in (200, #"{"code":0,"message":"","data":null}"#) }
         _ = try await client.send(Endpoint<EmptyResponse>(.get, "/v1/x"))

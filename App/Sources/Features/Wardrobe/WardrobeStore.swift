@@ -69,20 +69,21 @@ final class WardrobeStore {
     /// confirmed wear finish publishing even if this caller disappears.
     func reload() async {
         let generation = AccountLocalData.generation
+        let session = api.sessionGeneration
         while !Task.isCancelled, let wearRead, wearRead.generation == generation {
             await wearRead.task.value
         }
         guard !Task.isCancelled, generation == AccountLocalData.generation else { return }
-        await readPages(requestID: beginLoad(), generation: generation)
+        await readPages(requestID: beginLoad(), generation: generation, session: session)
     }
 
-    func refreshAfterWear() -> Task<Void, Never> {
+    func refreshAfterWear(forSession session: UUID) -> Task<Void, Never> {
         // Invalidate any pre-write snapshot before notifying Today or Ask. A view's
         // task may be replaced while this authoritative post-write read is running.
         let requestID = beginLoad()
         let generation = AccountLocalData.generation
         wearRead?.task.cancel()
-        let refresh = Task { await readPages(requestID: requestID, generation: generation) }
+        let refresh = Task { await readPages(requestID: requestID, generation: generation, session: session) }
         wearRead = (requestID, generation, refresh)
         return refresh
     }
@@ -94,7 +95,7 @@ final class WardrobeStore {
         return id
     }
 
-    private func readPages(requestID: UUID, generation: UUID) async {
+    private func readPages(requestID: UUID, generation: UUID, session: UUID) async {
         defer {
             if loadID == requestID { loadID = nil }
             if wearRead?.id == requestID { wearRead = nil }
@@ -107,7 +108,7 @@ final class WardrobeStore {
             var seen: Set<String> = []
             var offset = 0
             while true {
-                let page = try await api.send(Endpoints.wardrobeItems(limit: Self.pageSize, offset: offset))
+                let page = try await api.send(Endpoints.wardrobeItems(limit: Self.pageSize, offset: offset), forSession: session)
                 guard requestID == loadID, generation == AccountLocalData.generation else { return }
                 loaded += page.items.filter { seen.insert($0.itemId).inserted }
                 offset += page.items.count
