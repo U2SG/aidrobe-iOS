@@ -121,8 +121,15 @@ struct SwapSheet: View {
         } catch is CancellationError {
             return
         } catch {
-            needsReload = (error as? APIError)?.status == 409
-            failure = needsReload ? "这套已经有新修改，请先看最新版本。" : userMessage(for: error)
+            let apiError = error as? APIError
+            needsReload = apiError?.status == 409
+            if needsReload {
+                failure = "这套已经有新修改，请先看最新版本。"
+            } else if apiError?.status == 422, apiError?.reason == "same_replacement_item" {
+                failure = "这件已经在搭配里，请换一件。"
+            } else {
+                failure = userMessage(for: error)
+            }
         }
     }
 }
@@ -393,7 +400,7 @@ struct ContextSheet: View {
                     .accessibilityLabel("关闭")
                 }
                 FlowLayout {
-                    ForEach(ContextChip.all) { option in
+                    ForEach(ContextChip.allCases) { option in
                         Chip(title: option.title, isSelected: chip == option && cleaned.isEmpty) {
                             request = ""
                             chip = chip == option ? nil : option

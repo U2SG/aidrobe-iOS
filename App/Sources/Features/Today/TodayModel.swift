@@ -13,21 +13,18 @@ struct BoardItem: Identifiable, Equatable {
     var id: String { slotID }
 }
 
-/// A situation the user can tell Today about; the backend maps each to fixed
-/// generation constraints (`context_override.py`).
-struct ContextChip: Identifiable, Equatable {
-    let id: String
-    let title: String
-
-    static let all = [
-        ContextChip(id: "meeting", title: "今天有会"),
-        ContextChip(id: "comfy", title: "想舒服一点"),
-        ContextChip(id: "walk", title: "要走很多路"),
-        ContextChip(id: "lowKey", title: "想低调一点"),
-        ContextChip(id: "coldOffice", title: "办公室有点冷"),
-        ContextChip(id: "stayIn", title: "不怎么出门"),
-        ContextChip(id: "noSkirt", title: "不想穿裙子"),
-    ]
+extension ContextChip {
+    var title: String {
+        switch self {
+        case .meeting: "今天有会"
+        case .comfy: "想舒服一点"
+        case .walk: "要走很多路"
+        case .lowKey: "想低调一点"
+        case .coldOffice: "办公室有点冷"
+        case .stayIn: "不怎么出门"
+        case .noSkirt: "不想穿裙子"
+        }
+    }
 }
 
 @MainActor
@@ -47,8 +44,15 @@ final class TodayModel {
     private(set) var favoriteOutfitIDs: Set<String> = []
     private(set) var changingFavorites: Set<String> = []
     private(set) var feedbackTags: [Wire.FeedbackTagResponse] = []
-    private(set) var appliedChip: ContextChip?
-    private(set) var appliedText: String?
+    private var appliedOverride: TodayOverrideSelection?
+    var appliedChip: ContextChip? {
+        if case let .chip(chip) = appliedOverride { return chip }
+        return nil
+    }
+    var appliedText: String? {
+        if case let .text(text) = appliedOverride { return text }
+        return nil
+    }
     private(set) var isRefreshing = false
     private(set) var isRevising = false
     private(set) var needsLatestVersion = false
@@ -145,6 +149,7 @@ final class TodayModel {
 
     /// Asks for a fresh set, optionally for a stated situation.
     func refresh(chip: ContextChip? = nil, text: String? = nil) async throws {
+        guard accountGeneration == AccountLocalData.generation else { throw CancellationError() }
         guard !isRefreshing, !isRevising else { return }
         let mutation = UUID()
         mutationID = mutation
@@ -152,9 +157,7 @@ final class TodayModel {
         defer { isRefreshing = false }
         let result = try await api.send(Endpoints.refreshToday(chipID: chip?.id, text: text))
         guard mutationID == mutation, accountGeneration == AccountLocalData.generation else { return }
-        apply(result)
-        appliedChip = result.appliedContext == nil ? nil : chip
-        appliedText = chip == nil ? result.appliedContext?.overrideText : nil
+        apply(result, submittedChip: chip, submittedText: text)
     }
 
     static func refreshMessage(_ error: any Error) -> String {
@@ -165,8 +168,13 @@ final class TodayModel {
         }
     }
 
-    private func apply(_ today: Wire.TodayRecommendationResponse) {
+    private func apply(
+        _ today: Wire.TodayRecommendationResponse, submittedChip: ContextChip? = nil, submittedText: String? = nil
+    ) {
         self.today = today
+        appliedOverride = TodayOverrideSelection.applied(
+            today.appliedContext, submittedChip: submittedChip, submittedText: submittedText
+        )
         needsLatestVersion = false
         wornOutfitIDs = wornLedger.outfits(on: today.recommendationDate)
         favoriteOutfitIDs = Set(today.outfits?.filter { $0.isFavorited == true }.map(\.outfitId) ?? [])
@@ -307,6 +315,8 @@ final class TodayModel {
         }
         guard mutationID == mutation, accountGeneration == AccountLocalData.generation else { throw CancellationError() }
         if revised.status == .adopted, var current = today {
+            // The revision response replaces the recommendation without supplying a Today context.
+            current.appliedContext = nil
             current.outfits = [revised.outfit]
             current.recommendationId = revised.recommendationId
             current.revision = revised.recommendationRevision
