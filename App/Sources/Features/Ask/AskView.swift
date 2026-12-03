@@ -12,6 +12,7 @@ struct AskView<Tools: View>: View {
     @State private var tripSource: PackingDesignSource?
     @State private var shopping: AskShoppingPresentation?
     @State private var purchaseToReveal: (conversationID: String, decisionID: String)?
+    @State private var showsHistory = false
     @State private var showsCurrentOutfit = true
     @State private var scrollPosition = ScrollPosition(idType: AskScrollTarget.self)
     /// Turns whose question has scrolled up to the pinned bar.
@@ -50,6 +51,9 @@ struct AskView<Tools: View>: View {
                 PackingListDetailView(listID: route.listID, model: model.packing)
                     .toolbar(.visible, for: .navigationBar)
             }
+        }
+        .sheet(isPresented: $showsHistory) {
+            if let model { AskHistorySheet(model: model) }
         }
         .sheet(item: $tripSource, onDismiss: {
             Task { await model?.refreshSavedDesign() }
@@ -202,7 +206,7 @@ struct AskView<Tools: View>: View {
         .onScrollGeometryChange(for: CGFloat.self) { $0.contentInsets.top } action: { _, inset in
             topInset = inset
         }
-        .safeAreaBar(edge: .top) { newConversationButton(model) }
+        .safeAreaBar(edge: .top) { conversationControls(model) }
         .overlay(alignment: .trailing) { progressRail(model) }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollDismissesKeyboard(.interactively)
@@ -360,26 +364,38 @@ struct AskView<Tools: View>: View {
         model.hasConversation || model.restorationFailure != nil
     }
 
-    /// Pinned above the page so a new conversation never needs a scroll back up;
-    /// as a safe-area bar it also keeps scroll targets from landing under it.
-    @ViewBuilder private func newConversationButton(_ model: AskModel) -> some View {
-        if showsNewConversation(model) {
+    /// Keep conversation controls in reach even at the end of a long chat.
+    private func conversationControls(_ model: AskModel) -> some View {
+        HStack(spacing: Spacing.tight) {
             Button {
-                draft = ""
                 isTyping = false
-                Task { await model.startOver() }
+                showsHistory = true
             } label: {
-                Image(systemName: "square.and.pencil")
-                    .frame(width: 28, height: 28)
+                Label("之前问过", systemImage: "clock")
+                    .font(.subheadline)
+                    .frame(minHeight: 28)
             }
             .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .disabled(model.isBusy)
-            .accessibilityLabel("新对话")
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.horizontal, Spacing.screen)
-            .padding(.bottom, Spacing.tight)
+            .accessibilityIdentifier("ask.history")
+
+            if showsNewConversation(model) {
+                Button {
+                    draft = ""
+                    isTyping = false
+                    Task { await model.startOver() }
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .disabled(model.isBusy)
+                .accessibilityLabel("新对话")
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.horizontal, Spacing.screen)
+        .padding(.bottom, Spacing.tight)
     }
 
     @ViewBuilder private func progressRail(_ model: AskModel) -> some View {
@@ -429,7 +445,7 @@ struct AskView<Tools: View>: View {
         }
     }
 
-    /// Before the first question: things to ask, neighbouring tools, earlier questions.
+    /// Before the first question: things to ask and neighbouring tools.
     @ViewBuilder private func opening(_ model: AskModel) -> some View {
         VStack(alignment: .leading, spacing: Spacing.control) {
             SectionHeading(title: "可以这样问")
@@ -440,33 +456,6 @@ struct AskView<Tools: View>: View {
             }
         }
         if Tools.self != EmptyView.self { toolsSection }
-        if !model.earlier.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                SectionHeading(title: "之前问过")
-                    .padding(.bottom, 4)
-                ForEach(model.earlier.prefix(8), id: \.askSessionId) { item in
-                    Button {
-                        Task { await model.reopen(item) }
-                    } label: {
-                        HStack(spacing: Spacing.row) {
-                            Text(item.question)
-                                .font(.body)
-                                .foregroundStyle(Color.label)
-                                .lineLimit(1)
-                            Spacer(minLength: Spacing.tight)
-                            Text(item.createdAt.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN"))))
-                                .font(.subheadline)
-                                .foregroundStyle(Color.tertiaryLabel)
-                        }
-                        .frame(minHeight: 48)
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.isBusy)
-                    Divider().overlay(Color.separator)
-                }
-            }
-        }
     }
 
     private var toolsSection: some View {
@@ -627,6 +616,113 @@ struct AskView<Tools: View>: View {
 extension AskView where Tools == EmptyView {
     init() {
         self.init { EmptyView() }
+    }
+}
+
+private struct AskHistorySheet: View {
+    private struct SearchRequest: Equatable {
+        var query = ""
+        var attempt = 0
+
+        var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    private enum Phase {
+        case loading
+        case loaded([Wire.AskHistoryItem])
+        case failed(String)
+    }
+
+    let model: AskModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var request = SearchRequest()
+    @State private var phase = Phase.loading
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    switch phase {
+                    case .loading:
+                        ProgressView(request.term.isEmpty ? "正在读取记录…" : "正在搜索…")
+                    case let .loaded(items):
+                        if items.isEmpty {
+                            Text(request.term.isEmpty ? "还没有之前的问答" : "没有找到相关问答")
+                                .foregroundStyle(Color.secondaryLabel)
+                        } else {
+                            SectionHeading(title: request.term.isEmpty ? "最近记录" : "匹配记录")
+                            ForEach(items, id: \.askSessionId) { item in
+                                historyRow(item)
+                                Divider().overlay(Color.separator)
+                            }
+                        }
+                    case let .failed(message):
+                        Text(message).foregroundStyle(Color.secondaryLabel)
+                        Button("重新读取") { request.attempt += 1 }
+                            .padding(.top, Spacing.tight)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Spacing.screen)
+                .padding(.vertical, Spacing.row)
+            }
+            .background(Color.background)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("之前问过")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $request.query, placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "搜索提问和回答"
+            )
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .task(id: request) { [request] in await load(request) }
+    }
+
+    private func historyRow(_ item: Wire.AskHistoryItem) -> some View {
+        Button {
+            dismiss()
+            Task { await model.reopen(item) }
+        } label: {
+            HStack(alignment: .top, spacing: Spacing.row) {
+                VStack(alignment: .leading, spacing: Spacing.tight) {
+                    Text(item.question).foregroundStyle(Color.label).lineLimit(2)
+                    if !request.term.isEmpty, let answer = item.answer, !answer.isEmpty {
+                        Text(answer).font(.subheadline).foregroundStyle(Color.secondaryLabel).lineLimit(2)
+                    }
+                }
+                Spacer(minLength: Spacing.tight)
+                Text(item.createdAt.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN"))))
+                    .font(.subheadline)
+                    .foregroundStyle(Color.tertiaryLabel)
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .padding(.vertical, Spacing.tight)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isBusy)
+    }
+
+    private func load(_ request: SearchRequest) async {
+        guard !Task.isCancelled, request == self.request else { return }
+        phase = .loading
+        do {
+            let term = request.term
+            if !term.isEmpty { try await Task.sleep(for: .milliseconds(350)) }
+            let items = try await model.loadHistory(matching: term.isEmpty ? nil : term)
+            guard !Task.isCancelled, request == self.request else { return }
+            phase = .loaded(items)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, request == self.request else { return }
+            phase = .failed(userMessage(for: error))
+        }
     }
 }
 
