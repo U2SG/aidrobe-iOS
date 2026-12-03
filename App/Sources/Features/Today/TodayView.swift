@@ -43,7 +43,7 @@ struct TodayView: View {
         .toolbar(.hidden, for: .navigationBar)
         .task(id: change.id) {
             // Returning to the tab with the same change is a new appearance.
-            let reload = handledChangeID == change.id ? nil : change
+            let reload = handledChangeID == change.id ? OutfitChange() : change
             handledChangeID = change.id
             if model == nil {
                 model = TodayModel(

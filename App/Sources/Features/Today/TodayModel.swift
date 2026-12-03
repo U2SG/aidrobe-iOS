@@ -134,7 +134,7 @@ final class TodayModel {
         loadID = requestID
         let mutation = mutationID
         if today == nil { phase = .loading }
-        async let wardrobeDetails: Void = wardrobe.load(for: change)
+        async let wardrobeDetails: Void = change == nil ? wardrobe.reload() : wardrobe.load(for: change)
         do {
             let today = try await api.send(Endpoints.today())
             guard !Task.isCancelled, loadID == requestID, mutationID == mutation,

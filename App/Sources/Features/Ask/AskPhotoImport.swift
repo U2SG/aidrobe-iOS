@@ -171,7 +171,7 @@ final class AskPhotoImportModel {
                 updateBatch(batchID) { $0.failure = userMessage(for: error) }
             }
         }
-        if added { await wardrobe.load() }
+        if added { await wardrobe.reload() }
     }
 
     // MARK: Pipeline

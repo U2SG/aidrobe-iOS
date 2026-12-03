@@ -62,7 +62,7 @@ struct WardrobeView: View {
                 } description: {
                     Text(message)
                 } actions: {
-                    Button("再试一次") { Task { await store.load() } }
+                    Button("再试一次") { Task { await store.reload() } }
                         .buttonStyle(.glass)
                 }
             case .loaded:
@@ -90,7 +90,7 @@ struct WardrobeView: View {
             }
         }
         .sheet(isPresented: $isImporting) {
-            ImportFlowView { Task { await store.load() } }
+            ImportFlowView { Task { await store.reload() } }
         }
         .sheet(isPresented: $showsFilters) { filters }
         .toast($notice)
@@ -154,7 +154,7 @@ struct WardrobeView: View {
             .padding(.bottom, Spacing.section)
         }
         .searchable(text: $query, prompt: "找一件衣服")
-        .refreshable { await store.load() }
+        .refreshable { await store.reload() }
         .animation(.snappy, value: category)
     }
 

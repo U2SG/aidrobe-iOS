@@ -28,6 +28,13 @@ final class WardrobeStore {
     private let api: APIClient
     private static let pageSize = 100
     private var loadID: UUID?
+    @ObservationIgnored private var wearRead: (id: UUID, generation: UUID, task: Task<Void, Never>)?
+
+    private var currentWearRead: Task<Void, Never>? {
+        guard let wearRead, wearRead.generation == AccountLocalData.generation else { return nil }
+        return wearRead.task
+    }
+
     var isLoading: Bool { loadID != nil }
 
     init(api: APIClient) {
@@ -51,12 +58,22 @@ final class WardrobeStore {
     }
 
     func load(for change: OutfitChange? = nil) async {
-        if let refresh = change?.wardrobeRefresh {
+        if let refresh = currentWearRead ?? change?.wardrobeRefresh {
             await refresh.value
             return
         }
-        guard !Task.isCancelled else { return }
-        await readPages(requestID: beginLoad(), generation: AccountLocalData.generation)
+        await reload()
+    }
+
+    /// Explicit refreshes and imports need their own fresh snapshot. Let a
+    /// confirmed wear finish publishing even if this caller disappears.
+    func reload() async {
+        let generation = AccountLocalData.generation
+        while !Task.isCancelled, let wearRead, wearRead.generation == generation {
+            await wearRead.task.value
+        }
+        guard !Task.isCancelled, generation == AccountLocalData.generation else { return }
+        await readPages(requestID: beginLoad(), generation: generation)
     }
 
     func refreshAfterWear() -> Task<Void, Never> {
@@ -64,7 +81,10 @@ final class WardrobeStore {
         // task may be replaced while this authoritative post-write read is running.
         let requestID = beginLoad()
         let generation = AccountLocalData.generation
-        return Task { await readPages(requestID: requestID, generation: generation) }
+        wearRead?.task.cancel()
+        let refresh = Task { await readPages(requestID: requestID, generation: generation) }
+        wearRead = (requestID, generation, refresh)
+        return refresh
     }
 
     private func beginLoad() -> UUID {
@@ -75,7 +95,10 @@ final class WardrobeStore {
     }
 
     private func readPages(requestID: UUID, generation: UUID) async {
-        defer { if loadID == requestID { loadID = nil } }
+        defer {
+            if loadID == requestID { loadID = nil }
+            if wearRead?.id == requestID { wearRead = nil }
+        }
         guard requestID == loadID, generation == AccountLocalData.generation else { return }
         do {
             // Every screen treats a missing id as "no longer in the wardrobe", so
@@ -98,11 +121,15 @@ final class WardrobeStore {
                 if items.isEmpty { phase = .idle }
                 return
             }
-            if items.isEmpty { phase = .failed(userMessage(for: error)) }
+            if items.isEmpty || wearRead?.id == requestID {
+                phase = .failed(userMessage(for: error))
+            }
         }
     }
 
     func reset() {
+        wearRead?.task.cancel()
+        wearRead = nil
         loadID = nil
         items = []
         phase = .idle

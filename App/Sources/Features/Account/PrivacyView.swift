@@ -185,7 +185,7 @@ struct PrivacyView: View {
             do {
                 _ = try await app.api.send(Endpoints.clearAllData())
                 AccountLocalData.clear()
-                await app.wardrobe.load()
+                await app.wardrobe.reload()
                 notice = "已清空"
             } catch {
                 notice = userMessage(for: error)

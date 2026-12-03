@@ -145,7 +145,7 @@ private struct ClothesStep: View {
             .controlSize(.large)
         }
         .sheet(isPresented: $isImporting) {
-            ImportFlowView { Task { await app.wardrobe.load() } }
+            ImportFlowView { Task { await app.wardrobe.reload() } }
         }
         .task { await app.wardrobe.load() }
     }

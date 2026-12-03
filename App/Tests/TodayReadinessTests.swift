@@ -177,6 +177,7 @@ private actor WearPaginationTransport: HTTPTransport {
     let day: String
     private var worn: Bool
     private var revision = 0
+    private var failingOffset: Int?
     private(set) var offsets: [Int: [Int]] = [:]
     private(set) var methods: [String] = []
 
@@ -186,6 +187,10 @@ private actor WearPaginationTransport: HTTPTransport {
         self.size = size
         self.day = day
         self.worn = initiallyWorn
+    }
+
+    func failNextPage(at offset: Int) {
+        failingOffset = offset
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -228,6 +233,10 @@ private actor WearPaginationTransport: HTTPTransport {
                 secondAccountOffsets.append(offset)
             } else {
                 offsets[revision, default: []].append(offset)
+                if failingOffset == offset {
+                    failingOffset = nil
+                    throw URLError(.networkConnectionLost)
+                }
                 gate = gates[.page(revision, offset)]
             }
             let items = (offset..<min(offset + 100, size)).map { index in
@@ -419,6 +428,77 @@ extension TodayReadinessTests {
             let newAccountPages = await transport.secondAccountOffsets
             XCTAssertEqual(newAccountPages, [0])
             XCTAssertEqual(app.wardrobe.items.map(\.itemId), [WearPaginationTransport.secondShirt])
+        }
+    }
+}
+
+extension TodayReadinessTests {
+    @MainActor func testCancellingWardrobeTabLoadCannotReplaceThePostWriteRead() async throws {
+        let day = JournalDay.today
+        for worn in [true, false] {
+            let tail = WearResponseGate()
+            addTeardownBlock { await tail.release() }
+            let transport = WearPaginationTransport(size: 101, day: day, initiallyWorn: !worn, gates: [.page(1, 100): tail])
+            let app = wearApp(transport)
+            let model = today(in: app)
+            await model.load()
+            let outfit = try XCTUnwrap(model.outfits.first?.outfitId)
+            let write = Task { await model.setWorn(worn, for: outfit, on: day) }
+            guard await XCTWaiter.fulfillment(of: [tail.arrived], timeout: 10) == .completed else {
+                XCTFail("Expected the last post-write page")
+                return
+            }
+            let enteringTab = XCTestExpectation(description: "Wardrobe tab starts its ordinary load")
+            let tab = Task { @MainActor in
+                enteringTab.fulfill()
+                await app.wardrobe.load()
+            }
+            // Both tasks run on MainActor. The test regains it after the tab has
+            // entered load() and suspended, while the writer still waits for its tail.
+            let entered = await XCTWaiter.fulfillment(of: [enteringTab], timeout: 10)
+            XCTAssertEqual(entered, .completed)
+            tab.cancel()
+            await tail.release()
+            await tab.value
+            await write.value
+            let reads = await transport.offsets[1]
+            XCTAssertEqual(reads, [0, 100])
+            XCTAssertEqual(app.wardrobe.phase, .loaded)
+            let item = try XCTUnwrap(app.wardrobe.item(TodayTransport.shirt))
+            XCTAssertEqual(item.wearCount, worn ? 9 : 8)
+            XCTAssertEqual(item.lastWorn, worn ? day : "2021-07-11")
+        }
+    }
+
+    @MainActor func testFailedPostWriteTailWithCachedItemsCanRetryWithoutWritingAgain() async throws {
+        let day = JournalDay.today
+        for worn in [true, false] {
+            let transport = WearPaginationTransport(size: 101, day: day, initiallyWorn: !worn)
+            let app = wearApp(transport)
+            let model = today(in: app)
+            await model.load()
+            let outfit = try XCTUnwrap(model.outfits.first?.outfitId)
+            let cached = try XCTUnwrap(app.wardrobe.item(TodayTransport.shirt))
+            await transport.failNextPage(at: 100)
+            await model.setWorn(worn, for: outfit, on: day)
+            XCTAssertEqual(model.wear.isWorn(outfit, deviceDay: day), worn)
+            if case let .failed(message) = app.wardrobe.phase {
+                XCTAssertFalse(message.isEmpty)
+            } else {
+                XCTFail("The wardrobe must surface the failed refresh even with a complete old snapshot")
+            }
+            let kept = try XCTUnwrap(app.wardrobe.item(TodayTransport.shirt))
+            XCTAssertEqual(kept.wearCount, cached.wearCount)
+            XCTAssertEqual(kept.lastWorn, cached.lastWorn)
+            await app.wardrobe.reload()
+            XCTAssertEqual(app.wardrobe.phase, .loaded)
+            let item = try XCTUnwrap(app.wardrobe.item(TodayTransport.shirt))
+            XCTAssertEqual(item.wearCount, worn ? 9 : 8)
+            XCTAssertEqual(item.lastWorn, worn ? day : "2021-07-11")
+            let reads = await transport.offsets[1]
+            let writes = await transport.methods
+            XCTAssertEqual(reads, [0, 100, 0, 100])
+            XCTAssertEqual(writes, [worn ? "POST" : "DELETE"])
         }
     }
 }
