@@ -329,13 +329,12 @@ final class TodayModel {
         }
         guard mutationID == mutation, accountGeneration == AccountLocalData.generation else { throw CancellationError() }
         if revised.status == .adopted, var current = today {
-            // The revision response replaces the recommendation without supplying a Today context.
-            current.appliedContext = nil
+            // A same-day piece swap keeps the original daily's applied context.
             current.outfits = [revised.outfit]
             current.recommendationId = revised.recommendationId
             current.revision = revised.recommendationRevision
             if let day = revised.recommendationDate { current.recommendationDate = day }
-            apply(current)
+            apply(current, submittedChip: appliedChip, submittedText: appliedText)
         }
         syncOutfit(revised.outfit, recommendationDate: revised.recommendationDate)
         revisedOutfitID = revised.outfit.outfitId
@@ -345,18 +344,32 @@ final class TodayModel {
 
     // MARK: Actions
 
-    func markWorn(_ outfitID: String, on displayedDay: String?) async {
-        guard !isRefreshing, !isRevising, !needsLatestVersion, accountGeneration == AccountLocalData.generation,
-              let action = wear.begin(outfitID, displayedDay: displayedDay, deviceDay: JournalDay.today) else { return }
+    func canSetWorn(_ worn: Bool, for outfitID: String, on displayedDay: String?) -> Bool {
+        !isRefreshing && !isRevising && !needsLatestVersion && accountGeneration == AccountLocalData.generation
+            && wear.canSetWorn(worn, for: outfitID, displayedDay: displayedDay, deviceDay: JournalDay.today)
+    }
+
+    func setWorn(_ worn: Bool, for outfitID: String, on displayedDay: String?) async {
+        guard canSetWorn(worn, for: outfitID, on: displayedDay),
+              let action = wear.begin(outfitID, displayedDay: displayedDay, deviceDay: JournalDay.today, worn: worn)
+        else { return }
         do {
-            let receipt = try await api.send(Endpoints.markWorn(outfitID: action.outfitID))
+            let success: Bool
+            let wornDate: String?
+            if worn {
+                let receipt = try await api.send(Endpoints.markWorn(outfitID: action.outfitID))
+                (success, wornDate) = (receipt.success, receipt.wornDate)
+            } else {
+                let receipt = try await api.send(Endpoints.undoWear(outfitID: action.outfitID, wornDate: action.day))
+                (success, wornDate) = (receipt.success, receipt.wornDate)
+            }
             guard accountGeneration == AccountLocalData.generation else { return }
-            let day = wear.finish(action, receipt: receipt, deviceDay: JournalDay.today)
-            guard receipt.success else {
-                if wear.displays(action, deviceDay: JournalDay.today) { notice = "没能记录穿着，请再试一次" }
+            let day = wear.finish(action, success: success, wornDate: wornDate, deviceDay: JournalDay.today)
+            guard success else {
+                if wear.displays(action, deviceDay: JournalDay.today) { notice = "没能更新穿着记录，请再试一次" }
                 return
             }
-            if let day { wornLedger.record(action.outfitID, on: day) }
+            if let day { wornLedger.setWorn(worn, for: action.outfitID, on: day) }
             loadID = UUID()
             onWearChange()
             await wardrobe.load()
@@ -438,11 +451,13 @@ private struct WornLedger {
         return Set(stored?[day] ?? [])
     }
 
-    func record(_ outfitID: String, on day: String) {
+    func setWorn(_ worn: Bool, for outfitID: String, on day: String) {
         var stored = UserDefaults.standard.dictionary(forKey: Self.key) as? [String: [String]] ?? [:]
         // Keep the newest action day even when an older request finishes later.
         if let latest = stored.keys.max(), latest > day { return }
-        stored = [day: Array(Set(stored[day] ?? []).union([outfitID]))]
+        var ids = Set(stored[day] ?? [])
+        if worn { ids.insert(outfitID) } else { ids.remove(outfitID) }
+        stored = [day: Array(ids)]
         UserDefaults.standard.set(stored, forKey: Self.key)
     }
 }

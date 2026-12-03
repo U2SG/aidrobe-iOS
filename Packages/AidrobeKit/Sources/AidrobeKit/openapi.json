@@ -2527,6 +2527,78 @@
       }
      }
     }
+   },
+   "delete": {
+    "tags": [
+     "recommendations"
+    ],
+    "summary": "Undo Wear Outfit",
+    "description": "Undo this account's wear mark for today. Repeated requests succeed.",
+    "operationId": "undo_wear_outfit_v1_recommendations_outfits__outfit_id__wear_delete",
+    "parameters": [
+     {
+      "name": "outfit_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Outfit Id"
+      }
+     },
+     {
+      "name": "worn_date",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "format": "date",
+       "description": "Expected account-local day of the wear mark",
+       "title": "Worn Date"
+      },
+      "description": "Expected account-local day of the wear mark"
+     },
+     {
+      "name": "Authorization",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "title": "Authorization"
+      }
+     },
+     {
+      "name": "X-User-Id",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "title": "X-User-Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ResponseModel_UndoWearOutfitResponse_"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
    }
   },
   "/v1/recommendations/outfits/{outfit_id}/feedback/bundle": {
@@ -12555,6 +12627,25 @@
     "type": "object",
     "title": "ResponseModel[TodayRecommendationResponse]"
    },
+   "ResponseModel_UndoWearOutfitResponse_": {
+    "properties": {
+     "code": {
+      "type": "integer",
+      "title": "Code",
+      "default": 0
+     },
+     "message": {
+      "type": "string",
+      "title": "Message",
+      "default": "ok"
+     },
+     "data": {
+      "$ref": "#/components/schemas/UndoWearOutfitResponse"
+     }
+    },
+    "type": "object",
+    "title": "ResponseModel[UndoWearOutfitResponse]"
+   },
    "ResponseModel_UserSettingsResponse_": {
     "properties": {
      "code": {
@@ -13354,6 +13445,30 @@
      "wear_count"
     ],
     "title": "TopItemResponse"
+   },
+   "UndoWearOutfitResponse": {
+    "properties": {
+     "success": {
+      "type": "boolean",
+      "title": "Success"
+     },
+     "worn_date": {
+      "type": "string",
+      "format": "date",
+      "title": "Worn Date"
+     },
+     "removed": {
+      "type": "boolean",
+      "title": "Removed"
+     }
+    },
+    "type": "object",
+    "required": [
+     "success",
+     "worn_date",
+     "removed"
+    ],
+    "title": "UndoWearOutfitResponse"
    },
    "UpdateFitRequest": {
     "properties": {

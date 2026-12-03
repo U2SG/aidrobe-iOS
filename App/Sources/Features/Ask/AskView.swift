@@ -778,11 +778,12 @@ private struct StylingCard: View {
                     ) { Task { await actions.toggleFavorite(outfit) } }
                     .disabled(actions.changingFavorites.contains(outfit.outfitId))
                     if styling.status == .adopted, actions.wear.offersWear(outfit.outfitId, deviceDay: JournalDay.today) {
+                        let worn = actions.wear.isWorn(outfit.outfitId, deviceDay: JournalDay.today)
                         Button(
-                            actions.wear.isWorn(outfit.outfitId, deviceDay: JournalDay.today) ? "已记录穿着" : "今天穿了这套",
-                            systemImage: "checkmark"
-                        ) { Task { await actions.markWorn(outfit.outfitId, on: styling.recommendationDate) } }
-                        .disabled(!actions.wear.canMark(outfit.outfitId, deviceDay: JournalDay.today))
+                            worn ? "撤销今天的穿着记录" : "今天穿了这套",
+                            systemImage: worn ? "arrow.uturn.backward" : "checkmark"
+                        ) { Task { await actions.setWorn(!worn, for: outfit.outfitId, on: styling.recommendationDate) } }
+                        .disabled(!actions.canSetWorn(!worn, for: outfit.outfitId, on: styling.recommendationDate))
                     }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 18, height: 18)

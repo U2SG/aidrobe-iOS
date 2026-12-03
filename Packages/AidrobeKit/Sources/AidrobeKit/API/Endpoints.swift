@@ -31,6 +31,12 @@ public enum Endpoints {
         )
     }
 
+    public static func undoWear(outfitID: String, wornDate: String) -> Endpoint<Wire.UndoWearOutfitResponse> {
+        Endpoint(.delete, "/v1/recommendations/outfits/\(outfitID)/wear", query: [
+            URLQueryItem(name: "worn_date", value: wornDate),
+        ])
+    }
+
     public static func feedback(
         outfitID: String,
         type: FeedbackKind,

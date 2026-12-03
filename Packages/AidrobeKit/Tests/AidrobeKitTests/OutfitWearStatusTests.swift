@@ -38,6 +38,14 @@ private enum WearFixture {
                      "revision":2,"status":"adopted","outfit":\(outfits[0]),"constraints":{},"recommendation_date":"\(day)"}}
                     """)
             case "/v1/recommendations/outfits/\(second)/wear":
+                if request.httpMethod == "DELETE" {
+                    let url = try #require(request.url)
+                    #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems == [
+                        URLQueryItem(name: "worn_date", value: day)
+                    ])
+                    #expect(request.httpBody == nil)
+                    return (200, #"{"code":0,"data":{"success":true,"removed":false,"worn_date":"\#(day)"}}"#)
+                }
                 #expect(request.httpMethod == "POST")
                 let body = try #require(request.httpBody)
                 let payload = try JSONCoding.decoder.decode(Wire.WearOutfitRequest.self, from: body)
@@ -68,6 +76,15 @@ private enum WearFixture {
         let confirmed = state.finish(action, receipt: receipt, deviceDay: WearFixture.next)
         #expect(confirmed == day)
         #expect(state.wornIDs == [first, second])
+        let undo = state.begin(second, displayedDay: day, deviceDay: WearFixture.next, worn: false)
+        let undoAction = try #require(undo)
+        let duplicateUndo = state.begin(second, displayedDay: day, deviceDay: WearFixture.next, worn: false)
+        #expect(duplicateUndo == nil)
+        let removal = try await client.send(Endpoints.undoWear(outfitID: undoAction.outfitID, wornDate: undoAction.day))
+        #expect(!removal.removed)
+        let undoneDay = state.finish(undoAction, success: removal.success, wornDate: removal.wornDate, deviceDay: WearFixture.next)
+        #expect(undoneDay == day && state.wornIDs == [first])
+        #expect(state.canMark(second, deviceDay: WearFixture.next))
 
         let result = try await client.send(Endpoints.askConversation(conversation))
         let styling = try #require(result.styling)
@@ -94,7 +111,7 @@ private enum WearFixture {
         #expect(!state.offersWear(second.outfitId, deviceDay: day))
     }
 
-    @Test func olderTodayRecommendationShowsTodaysWearWithoutReopeningTheWearAction() throws {
+    @Test func fallbackLookCanBeWornAndUndoneOnTheAccountActionDay() throws {
         let yesterday = WearFixture.day
         let today = WearFixture.next
         let first = try WearFixture.decode(WearFixture.first, worn: true, date: today)
@@ -102,8 +119,22 @@ private enum WearFixture {
         var state = OutfitWearStatus()
         state.display([first, second], on: yesterday, surface: .today, deviceDay: today, locallyWorn: [second.outfitId])
         #expect(state.wornIDs == [first.outfitId])
-        #expect(!state.offersWear(first.outfitId, deviceDay: today))
-        #expect(!state.canMark(second.outfitId, deviceDay: today))
+        #expect(state.canSetWorn(false, for: first.outfitId, displayedDay: yesterday, deviceDay: today))
+        #expect(state.canMark(second.outfitId, deviceDay: today))
+        let started = state.begin(second.outfitId, displayedDay: yesterday, deviceDay: today)
+        let mark = try #require(started)
+        #expect(mark.day == today)
+        let confirmed = state.finish(mark, receipt: .init(success: true, wornDate: today), deviceDay: today)
+        #expect(confirmed == today && state.isWorn(second.outfitId, deviceDay: today))
+        let undo = state.begin(second.outfitId, displayedDay: yesterday, deviceDay: today, worn: false)
+        let undoAction = try #require(undo)
+        #expect(undoAction.day == today)
+        let failedUndo = state.finish(undoAction, success: false, wornDate: nil, deviceDay: today)
+        #expect(failedUndo == nil && state.isWorn(second.outfitId, deviceDay: today))
+        let retry = state.begin(second.outfitId, displayedDay: yesterday, deviceDay: today, worn: false)
+        let undoRetry = try #require(retry)
+        let undone = state.finish(undoRetry, success: true, wornDate: today, deviceDay: today)
+        #expect(undone == today && state.wornIDs == [first.outfitId])
         state.display([first], on: yesterday, surface: .adoptedOutfit, deviceDay: today, locallyWorn: [])
         #expect(state.wornIDs.isEmpty)
         let legacy = try WearFixture.decode(first.outfitId, worn: nil)

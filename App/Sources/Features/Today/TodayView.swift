@@ -392,8 +392,7 @@ private struct TodayPage: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.needsLatestVersion || model.isRevising || model.isRefreshing ||
-                              !model.wear.canMark(outfit.outfitId, deviceDay: JournalDay.today))
+                    .disabled(model.isRevising || model.isRefreshing || model.wear.isSubmitting(outfit.outfitId))
                     Divider().overlay(Color.separator)
                 }
             }
@@ -491,14 +490,26 @@ private struct TodayPage: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.glass)
+                    if model.wear.offersWear(shownID, deviceDay: JournalDay.today) {
+                        Button {
+                            Task { await model.setWorn(false, for: shownID, on: shownDay) }
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .accessibilityLabel("撤销今天的穿着记录")
+                        .accessibilityIdentifier("today.undoWear")
+                        .disabled(!model.canSetWorn(false, for: shownID, on: shownDay))
+                    }
                 } else {
                     Button {
-                        Task { await model.markWorn(shownID, on: shownDay) }
+                        Task { await model.setWorn(true, for: shownID, on: shownDay) }
                     } label: {
                         Text("今天穿了这套").fontWeight(.semibold).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.glassProminent)
-                    .disabled(model.needsLatestVersion || model.isRevising || model.isRefreshing)
+                    .disabled(!model.canSetWorn(true, for: shownID, on: shownDay))
                     .accessibilityIdentifier("today.markWorn")
                     .accessibilityHint("记录今天实际穿过这套衣服")
 
