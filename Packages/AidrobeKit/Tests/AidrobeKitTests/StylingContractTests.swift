@@ -62,6 +62,7 @@ private actor LostStylingResponse {
             if request.url?.path().hasSuffix("/share-asset") == true {
                 return (200, #"{"asset_id":"80000000-0000-0000-0000-000000000001","generation_status":"completed","image_url":"https://images.example.test/new.jpg"}"#)
             }
+            if request.url?.path().hasSuffix("/wear") == true { return (200, #"{"success":true}"#) }
             return (204, "")
         }
         let version = try await client.send(Endpoints.reviseOutfit(

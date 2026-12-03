@@ -40,6 +40,7 @@ final class AppModel {
     private(set) var askNavigationChange = UUID()
     private(set) var todayChange = UUID()
     private(set) var favoritesChange = UUID()
+    private(set) var pendingWear = OutfitWearStatus.PendingActions()
     var selectedTab: AppTab = .today
     /// Opt-in account setting: show purchase prices and cost per wear. Off until loaded.
     private(set) var tracksItemCosts = false
@@ -67,6 +68,10 @@ final class AppModel {
 
     func favoritesDidChange() {
         favoritesChange = UUID()
+        outfitActionsDidChange()
+    }
+
+    func outfitActionsDidChange() {
         todayChange = UUID()
         stylingChange = UUID()
     }
@@ -158,6 +163,7 @@ final class AppModel {
         tokens.clear()
         wardrobe.reset()
         AccountLocalData.clear()
+        pendingWear = .init()
         outfitToDiscuss = nil
         inspirationToDiscuss = nil
         conversationToDiscuss = nil

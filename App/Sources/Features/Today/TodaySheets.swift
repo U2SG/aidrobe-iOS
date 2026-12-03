@@ -149,7 +149,7 @@ struct FeedbackSheet: View {
         self.outfit = outfit
         self.model = model
         // Opened before wearing means "not this one"; after wearing, start neutral-positive.
-        _kind = State(initialValue: model.wornOutfitIDs.contains(outfit.outfitId) ? .like : .dislike)
+        _kind = State(initialValue: model.wear.isWorn(outfit.outfitId, deviceDay: JournalDay.today) ? .like : .dislike)
     }
 
     var body: some View {

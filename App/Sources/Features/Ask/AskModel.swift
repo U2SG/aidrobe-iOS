@@ -96,14 +96,16 @@ final class AskModel {
     init(
         api: APIClient, wardrobe: WardrobeStore, bookmark: ConversationBookmark? = nil,
         onRevision: @escaping (Wire.StylingResponse) -> Void = { _ in },
-        onFavoritesChange: @escaping () -> Void = {}
+        onFavoritesChange: @escaping () -> Void = {}, onWearChange: @escaping () -> Void = {},
+        pendingWear: OutfitWearStatus.PendingActions = .init()
     ) {
         self.api = api
         self.wardrobe = wardrobe
         self.bookmark = bookmark
         self.onRevision = onRevision
         outfitActions = TodayModel(
-            api: api, wardrobe: wardrobe, onRevision: onRevision, onFavoritesChange: onFavoritesChange
+            api: api, wardrobe: wardrobe, onRevision: onRevision, onFavoritesChange: onFavoritesChange,
+            onWearChange: onWearChange, pendingWear: pendingWear
         )
         packing = PackingModel(api: api)
         photoImports = AskPhotoImportModel(api: api, wardrobe: wardrobe)
@@ -344,6 +346,7 @@ final class AskModel {
         epoch = UUID()
         entries = []
         styling = nil
+        outfitActions.clearOutfitWear()
         designBrief = nil
         baseOutfit = nil
         inspiration = nil
@@ -445,6 +448,8 @@ final class AskModel {
             }
             if let result = result.styling {
                 outfitActions.syncOutfit(result.outfit, recommendationDate: result.recommendationDate)
+            } else {
+                outfitActions.clearOutfitWear()
             }
             bookmark?.save(result.conversationId)
             restorationFailure = nil
@@ -478,7 +483,10 @@ final class AskModel {
             let result = try await api.send(Endpoints.askConversation(id))
             guard isCurrent(expectedEpoch), conversationID == id, !Task.isCancelled else { return }
             if let result = result.styling { acceptRevision(result) }
-            else if (result.designBrief?.revision ?? 0) >= (expectedRevision ?? 0) { styling = nil }
+            else if (result.designBrief?.revision ?? 0) >= (expectedRevision ?? 0) {
+                styling = nil
+                outfitActions.clearOutfitWear()
+            }
             acceptBrief(result.designBrief)
             if previousPackingListID == packingListID, packingRevision == packing.listRevision {
                 syncPackingList(result.packingList)

@@ -95,7 +95,8 @@ struct AskView<Tools: View>: View {
             if model == nil {
                 model = AskModel(
                     api: app.api, wardrobe: app.wardrobe, bookmark: app.conversationBookmark,
-                    onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange
+                    onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange,
+                    onWearChange: app.outfitActionsDidChange, pendingWear: app.pendingWear
                 )
             }
             if let conversationID = app.conversationToDiscuss {
@@ -776,12 +777,13 @@ private struct StylingCard: View {
                         systemImage: "heart"
                     ) { Task { await actions.toggleFavorite(outfit) } }
                     .disabled(actions.changingFavorites.contains(outfit.outfitId))
-                    if styling.status == .adopted, styling.recommendationDate == JournalDay.today {
+                    if styling.status == .adopted, actions.wear.offersWear(outfit.outfitId, deviceDay: JournalDay.today) {
+                        let worn = actions.wear.isWorn(outfit.outfitId, deviceDay: JournalDay.today)
                         Button(
-                            actions.wornOutfitIDs.contains(outfit.outfitId) ? "已记录穿着" : "今天穿了这套",
-                            systemImage: "checkmark"
-                        ) { Task { await actions.markWorn(outfit) } }
-                        .disabled(actions.wornOutfitIDs.contains(outfit.outfitId))
+                            worn ? "撤销今天的穿着记录" : "今天穿了这套",
+                            systemImage: worn ? "arrow.uturn.backward" : "checkmark"
+                        ) { Task { await actions.setWorn(!worn, for: outfit.outfitId, on: styling.recommendationDate) } }
+                        .disabled(!actions.canSetWorn(!worn, for: outfit.outfitId, on: styling.recommendationDate))
                     }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 18, height: 18)

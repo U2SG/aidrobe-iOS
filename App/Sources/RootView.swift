@@ -58,6 +58,12 @@ struct MainTabView: View {
             }
         }
         .onChange(of: app.askNavigationChange) { askPath = NavigationPath() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            app.outfitActionsDidChange()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            app.outfitActionsDidChange()
+        }
     }
 }
 
