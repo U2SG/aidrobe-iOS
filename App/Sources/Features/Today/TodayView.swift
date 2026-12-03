@@ -241,6 +241,7 @@ private struct TodayPage: View {
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("分享这套")
+                                    .disabled(model.isPreparingShare(for: outfit))
                                     favoriteButton(outfit)
                                 }
                             }

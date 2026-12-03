@@ -60,6 +60,17 @@ targets:
         AIDROBE_ENABLE_V3_AVATAR: $(AIDROBE_ENABLE_V3_AVATAR)
         AIDROBE_ENABLE_V3_STATIC_TRYON: $(AIDROBE_ENABLE_V3_STATIC_TRYON)
         AIDROBE_ENABLE_V3_ANALYTICS: $(AIDROBE_ENABLE_V3_ANALYTICS)
+  AidrobeAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - App/Tests
+    dependencies:
+      - target: Aidrobe
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.aidrobe.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
   AidrobeUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -91,4 +102,5 @@ schemes:
     test:
       config: Debug
       targets:
+        - AidrobeAppTests
         - package: AidrobeKit/AidrobeKitTests

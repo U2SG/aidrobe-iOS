@@ -29,6 +29,7 @@
 		5A54C2BF4C4B9FE167736A02 /* AskPhotoImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAFCBFCABC028055FD092B5C /* AskPhotoImport.swift */; };
 		5C0C3B79ACF066F7F7B37AD7 /* AidrobeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 0730BC3AB439776772100C62 /* AidrobeKit */; };
 		62B421215558DCBB4C11386C /* PackingListsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AD06459FDBCD47AB94C1F02 /* PackingListsView.swift */; };
+		757256E3BBF2F8F8CBCBC81D /* TodayReadinessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858DD5E81C86E6468C85AF06 /* TodayReadinessTests.swift */; };
 		79C1BE8D93EC3E68EF2B957E /* AlbumScanResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F12865F13E2C3EDC8D225393 /* AlbumScanResultsView.swift */; };
 		7D5353BF6974C2B372A56C22 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D208FFC292AEFE6D9EAF8009 /* Assets.xcassets */; };
 		80AE3B8CE8F3E1F7ECB2766D /* WardrobeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1A53F1A45C63768FBDF85B /* WardrobeView.swift */; };
@@ -59,6 +60,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		0220A92EFB3A421C7430E07A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 441C51941FDA6255DD49EEC9 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FEF48C6BBB3B950490265696;
+			remoteInfo = Aidrobe;
+		};
 		A5FF082058860D775AEC444B /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 441C51941FDA6255DD49EEC9 /* Project object */;
@@ -70,6 +78,7 @@
 
 /* Begin PBXFileReference section */
 		01EC21FD09F2E7EC8B2F8A62 /* SubjectLiftLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubjectLiftLab.swift; sourceTree = "<group>"; };
+		071EB23DF46DD2FA06787F8D /* AidrobeAppTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AidrobeAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		099E0BD64A4A33AF42DC1637 /* OutfitRecordView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutfitRecordView.swift; sourceTree = "<group>"; };
 		0AD06459FDBCD47AB94C1F02 /* PackingListsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PackingListsView.swift; sourceTree = "<group>"; };
 		0EA80A62A0BE6725D5D0A4E5 /* AskModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskModel.swift; sourceTree = "<group>"; };
@@ -91,6 +100,7 @@
 		7AF1CF92CA5320F852850954 /* WalkthroughTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkthroughTests.swift; sourceTree = "<group>"; };
 		7D7D2EF10AE168316588D79A /* OnboardingFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingFlowView.swift; sourceTree = "<group>"; };
 		8587F1AAA07682D6879F836A /* TodaySheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodaySheets.swift; sourceTree = "<group>"; };
+		858DD5E81C86E6468C85AF06 /* TodayReadinessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayReadinessTests.swift; sourceTree = "<group>"; };
 		862ADEECC4DFCE04D2B0CCFD /* ItemDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemDetailView.swift; sourceTree = "<group>"; };
 		884677C2215F986B1BE94BEF /* AlbumScanModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumScanModel.swift; sourceTree = "<group>"; };
 		88F0A220DA8F46419E1AB257 /* GarmentImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GarmentImage.swift; sourceTree = "<group>"; };
@@ -151,6 +161,14 @@
 				D208FFC292AEFE6D9EAF8009 /* Assets.xcassets */,
 			);
 			path = Resources;
+			sourceTree = "<group>";
+		};
+		2F598026847653CC1FE52A88 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				858DD5E81C86E6468C85AF06 /* TodayReadinessTests.swift */,
+			);
+			path = Tests;
 			sourceTree = "<group>";
 		};
 		3080515F67A589B3151C3878 /* Sources */ = {
@@ -295,6 +313,7 @@
 			isa = PBXGroup;
 			children = (
 				FEFE39D7A23B90AE77A4A6DE /* Aidrobe.app */,
+				071EB23DF46DD2FA06787F8D /* AidrobeAppTests.xctest */,
 				3180A8492D7D9ED80704364A /* AidrobeUITests.xctest */,
 			);
 			name = Products;
@@ -374,6 +393,7 @@
 			children = (
 				1ECCBDDAA12E32D066B7279C /* Resources */,
 				3080515F67A589B3151C3878 /* Sources */,
+				2F598026847653CC1FE52A88 /* Tests */,
 				3288805770E3ED73583E1B50 /* UITests */,
 			);
 			path = App;
@@ -399,6 +419,24 @@
 			productName = AidrobeUITests;
 			productReference = 3180A8492D7D9ED80704364A /* AidrobeUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		9C97DF3D327533FDC2ACA321 /* AidrobeAppTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BDC45C9C5ECB08B04800C6DF /* Build configuration list for PBXNativeTarget "AidrobeAppTests" */;
+			buildPhases = (
+				AA7781A1BCF368D77BE8C3B7 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				3D549BB0B0D6D304956C976C /* PBXTargetDependency */,
+			);
+			name = AidrobeAppTests;
+			packageProductDependencies = (
+			);
+			productName = AidrobeAppTests;
+			productReference = 071EB23DF46DD2FA06787F8D /* AidrobeAppTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 		FEF48C6BBB3B950490265696 /* Aidrobe */ = {
 			isa = PBXNativeTarget;
@@ -456,6 +494,7 @@
 			projectRoot = "";
 			targets = (
 				FEF48C6BBB3B950490265696 /* Aidrobe */,
+				9C97DF3D327533FDC2ACA321 /* AidrobeAppTests */,
 				07832FC76C5FC3EAA667B04B /* AidrobeUITests */,
 			);
 		};
@@ -534,9 +573,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA7781A1BCF368D77BE8C3B7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				757256E3BBF2F8F8CBCBC81D /* TodayReadinessTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		3D549BB0B0D6D304956C976C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FEF48C6BBB3B950490265696 /* Aidrobe */;
+			targetProxy = 0220A92EFB3A421C7430E07A /* PBXContainerItemProxy */;
+		};
 		48F2A2FA093B9D450456A528 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = FEF48C6BBB3B950490265696 /* Aidrobe */;
@@ -545,6 +597,23 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		714BF134A5D758373526E7CF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.aidrobe.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Aidrobe.app/Aidrobe";
+			};
+			name = Debug;
+		};
 		72FBF178B8274212D7DCCDC8 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -602,6 +671,23 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
+		};
+		99F79F914BC828D2A4F6E69C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.aidrobe.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Aidrobe.app/Aidrobe";
+			};
+			name = Release;
 		};
 		A1861D08AC27776716D2FB6A /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -778,6 +864,15 @@
 			buildConfigurations = (
 				7A27572D232597AC552A08EE /* Debug */,
 				CE93ACD75A84E5BCA78309EB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		BDC45C9C5ECB08B04800C6DF /* Build configuration list for PBXNativeTarget "AidrobeAppTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				714BF134A5D758373526E7CF /* Debug */,
+				99F79F914BC828D2A4F6E69C /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

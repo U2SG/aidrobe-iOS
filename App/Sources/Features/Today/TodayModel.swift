@@ -134,11 +134,11 @@ final class TodayModel {
         loadID = requestID
         let mutation = mutationID
         if today == nil { phase = .loading }
+        async let wardrobeDetails: Void = wardrobe.load()
         do {
-            async let todayRequest = api.send(Endpoints.today())
-            async let wardrobeLoad: Void = wardrobe.load()
-            let (today, _) = try await (todayRequest, wardrobeLoad)
-            guard loadID == requestID, mutationID == mutation, accountGeneration == AccountLocalData.generation else { return }
+            let today = try await api.send(Endpoints.today())
+            guard !Task.isCancelled, loadID == requestID, mutationID == mutation,
+                  accountGeneration == AccountLocalData.generation else { return }
             apply(today)
             phase = .loaded
         } catch {
@@ -148,6 +148,7 @@ final class TodayModel {
             else if needsLatestVersion { notice = "没能读取最新搭配，请再试一次。已保存的版本仍然保留。" }
         }
         try? await loadFeedbackTags()
+        await wardrobeDetails
     }
 
     /// Asks for a fresh set, optionally for a stated situation.
@@ -213,6 +214,10 @@ final class TodayModel {
     }
 
     // MARK: Board
+
+    func isPreparingShare(for outfit: Wire.OutfitResponse) -> Bool {
+        (wardrobe.isLoading || wardrobe.phase == .idle) && outfit.items.contains { wardrobe.item($0.itemId) == nil }
+    }
 
     func boardItems(for outfit: Wire.OutfitResponse, useOriginalPhotoFallback: Bool = false) -> [BoardItem] {
         let order = ["outerwear", "top", "dress", "bottom", "shoes"]
