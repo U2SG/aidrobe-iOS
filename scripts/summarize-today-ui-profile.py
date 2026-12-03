@@ -89,6 +89,41 @@ def read_samples(path):
     return samples
 
 
+def post_wear_pages(path, samples):
+    first_pages = {key: {} for key in samples}
+    wears = {key: [] for key in samples}
+    with path.open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            try:
+                event = json.loads(line)
+                key = event["sample_id"]
+                require(event["outfit_id"] == samples[key]["outfit_id"] and event["mode"] == samples[key]["mode"],
+                        "event belongs to a different launch")
+                name, stamp = event["event"], event["monotonic_ns"]
+                if name == "wear_received":
+                    wears[key].append(stamp)
+                elif name in ("page_one_requested", "final_page_started", "final_page_sent"):
+                    round_id = event["round_id"]
+                    rounds = first_pages[key]
+                    if name == "page_one_requested":
+                        require(round_id not in rounds, "round ID reused")
+                        rounds[round_id] = []
+                    rounds[round_id].append((name, stamp))
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"{path}:{line_no}: {error}") from error
+
+    counts = {}
+    for key, rounds in first_pages.items():
+        wear = samples[key]["wear_received_ns"]
+        require(wears[key] == [wear], f"{path}: {key} should have exactly one wear POST")
+        post_wear = [events for events in rounds.values() if events[0][1] > wear]
+        starts = sum(name == "final_page_started" for events in post_wear for name, _ in events)
+        sent = sum(name == "final_page_sent" for events in post_wear for name, _ in events)
+        require(sent > 0, f"{path}: {key} has no completed post-wear pagination")
+        counts[key] = (len(post_wear), starts, sent)
+    return counts
+
+
 def percentiles(rows, key):
     values = sorted(row[key] for row in rows)
     return statistics.median(values), values[math.ceil(0.95 * len(values)) - 1]
@@ -137,14 +172,32 @@ def report(base, head):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("base", "head", "output"):
+    for arg in ("base", "head", "base-events", "head-events", "output"):
         parser.add_argument("--" + arg, required=True, type=Path)
     args = parser.parse_args()
     try:
-        markdown = report(read_samples(args.base), read_samples(args.head))
+        base, head = read_samples(args.base), read_samples(args.head)
+        markdown = report(base, head)
+        lines = ["", "## Wardrobe pagination after a successful wear POST", "",
+                 "Each first page supplies a distinct continuation offset in this 101-item wardrobe. "
+                 "The request and full response for the last page can therefore be attributed to the same round.",
+                 "", "| Wardrobe | Revision | First pages | Final requests | Complete final responses | "
+                 "Launches with exactly one full round |", "|---|---|---:|---:|---:|---:|"]
+        failures = []
+        for label, path, samples in (("Base", args.base_events, base), ("Head", args.head_events, head)):
+            counts = post_wear_pages(path, samples)
+            for mode in MODES:
+                measured = [counts[f"{mode}-{i}"] for i in range(WARMUPS, WARMUPS + MEASURED)]
+                first, last, sent = map(sum, zip(*measured))
+                lines.append(f"| {mode} | {label} | {first} | {last} | {sent} | "
+                             f"{measured.count((1, 1, 1))}/{MEASURED} |")
+            if label == "Head":
+                failures = [f"{key}: {value}" for key, value in counts.items() if value != (1, 1, 1)]
+        args.output.write_text(markdown + "\n".join(lines) + "\n", encoding="utf-8")
+        require(not failures, "expected one first page, one final request and one complete final response "
+                f"after wear in every head launch: {', '.join(failures)}")
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
-    args.output.write_text(markdown, encoding="utf-8")
 
 
 if __name__ == "__main__":

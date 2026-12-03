@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: "Baseline commit (defaults to Today before progressive wardrobe loading)"
+        description: "Baseline commit for manual runs (defaults to Today before progressive wardrobe loading)"
         required: false
         type: string
   pull_request:
@@ -13,6 +13,10 @@ on:
       - 'scripts/today-interaction-fixture.py'
       - 'scripts/summarize-today-ui-profile.py'
       - 'App/UITests/WalkthroughTests.swift'
+      - 'App/Sources/AidrobeApp.swift'
+      - 'App/Sources/Features/Today/TodayView.swift'
+      - 'App/Sources/Features/Today/TodayModel.swift'
+      - 'App/Sources/Features/Wardrobe/WardrobeStore.swift'
 
 permissions:
   contents: read
@@ -33,12 +37,13 @@ jobs:
       - name: Prepare both app versions and one simulator
         env:
           REQUESTED_BASE: ${{ inputs.baseline }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -eu
           export OUT="$RUNNER_TEMP/today-interaction"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
           mkdir -p "$OUT"
-          base_sha=f5449cffb4a03bfd8c43a32cdadc549bcc95623f
+          base_sha=${PR_BASE:-f5449cffb4a03bfd8c43a32cdadc549bcc95623f}
           if [[ -n "$REQUESTED_BASE" ]]; then
             base_sha=$(git rev-parse --verify --end-of-options "$REQUESTED_BASE^{commit}")
           fi
@@ -106,10 +111,13 @@ jobs:
           done
       - name: Compare verified wear interactions
         run: |
+          result=0
           python3 scripts/summarize-today-ui-profile.py --base "$OUT/base.jsonl" --head "$OUT/head.jsonl" \
-            --output "$OUT/report.md"
-          cat "$OUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+            --base-events "$OUT/base-events.jsonl" --head-events "$OUT/head-events.jsonl" \
+            --output "$OUT/report.md" || result=$?
+          if [[ -f "$OUT/report.md" ]]; then cat "$OUT/report.md" >> "$GITHUB_STEP_SUMMARY"; fi
           sed 's/^/    /' "$OUT/environment.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

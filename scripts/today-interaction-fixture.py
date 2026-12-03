@@ -36,6 +36,7 @@ class Sample:
             })
         self.times = {"created_ns": time.monotonic_ns()}
         self.launch_to_ready_ms = None
+        self.first_page_times = {}
         self.wear_count = 0
         self.worn_outfit_id = None
         self.cancelled_final_pages = 0
@@ -91,13 +92,16 @@ class Fixture(ThreadingHTTPServer):
         self.active = None
         self.samples = {}
 
-    def mark(self, sample, event, stamp=None):
+    def mark(self, sample, event, stamp=None, *, round_id=None):
         # All callers hold changed. Requests retain the sample captured on entry across any sleep.
         stamp = stamp if stamp is not None else time.monotonic_ns()
         sample.times.setdefault(event + "_ns", stamp)
         if self.events:
-            json.dump({"sample_id": sample.name, "mode": sample.mode, "outfit_id": sample.outfit_id,
-                       "event": event, "monotonic_ns": stamp}, self.events)
+            record = {"sample_id": sample.name, "mode": sample.mode, "outfit_id": sample.outfit_id,
+                      "event": event, "monotonic_ns": stamp}
+            if round_id is not None:
+                record["round_id"] = round_id
+            json.dump(record, self.events)
             self.events.write("\n")
             self.events.flush()
         self.changed.notify_all()
@@ -107,12 +111,14 @@ class Fixture(ThreadingHTTPServer):
             return sample.finished
         if sample.launch_to_ready_ms is None or sample.wear_count != 1:
             raise HTTPProblem(409, "expected a ready callback and exactly one matching wear POST")
-        # Marking worn can cancel the first URLSession request and start another Today load.
-        # Count only a body actually flushed; a disconnected, delayed handler keeps its original sample.
-        self.changed.wait_for(lambda: "final_page_sent_ns" in sample.times, timeout=self.delay_ms / 1000 + 3)
+        # An initial page may still be in flight when wear returns. Wait for a
+        # complete response from a round whose first page was requested after wear.
+        self.changed.wait_for(lambda: "post_wear_final_page_sent_ns" in sample.times,
+                              timeout=2 * self.delay_ms / 1000 + 5)
         if sample.finished is not None:
             return sample.finished
-        required = {"page_one_requested_ns", "final_page_started_ns", "final_page_available_ns", "final_page_sent_ns"}
+        required = {"page_one_requested_ns", "final_page_started_ns", "final_page_available_ns",
+                    "final_page_sent_ns", "post_wear_final_page_sent_ns"}
         if not required.issubset(sample.times) or sample.wear_count != 1:
             raise HTTPProblem(409, "waiting for both wardrobe pages and exactly one wear POST")
         row = sample.snapshot()
@@ -191,7 +197,9 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         with server.changed:
             sample = server.active
-            if sample is None or sample.finished:
+            # finish captures the timing snapshot. Continue logging this process
+            # until XCTest terminates it and creates the next sample.
+            if sample is None:
                 raise HTTPProblem(409, "no active sample")
             if stamp < sample.times["created_ns"]:
                 raise HTTPProblem(409, "request predates the active sample")
@@ -201,15 +209,27 @@ class Handler(BaseHTTPRequestHandler):
                 server.mark(sample, "today_requested", stamp)
                 data = sample.today()
             elif self.command == "GET" and path == "/v1/wardrobe-items":
-                if query == {"limit": ["100"], "offset": ["0"]}:
+                if query.keys() != {"limit", "offset"} or query["limit"] != ["100"] or len(query["offset"]) != 1:
+                    raise HTTPProblem(422, "expected one offset and a page limit of 100")
+                offset_value = query["offset"][0]
+                if offset_value == "0":
+                    # A distinct valid page size gives each round a distinct next
+                    # offset, even if two concurrent requests are both for page 1.
+                    page_size = 100 - len(sample.first_page_times)
+                    if page_size < 51:
+                        raise HTTPProblem(409, "too many pagination rounds for a 101-item sample")
                     offset = 0
-                    server.mark(sample, "page_one_requested", stamp)
-                elif query == {"limit": ["100"], "offset": ["100"]}:
-                    offset = 100
-                    server.mark(sample, "final_page_started", stamp)
+                    sample.first_page_times[page_size] = stamp
+                    round_id = 101 - page_size
+                    server.mark(sample, "page_one_requested", stamp, round_id=round_id)
+                elif offset_value.isdecimal() and int(offset_value) in sample.first_page_times:
+                    offset = page_size = int(offset_value)
+                    round_id = 101 - page_size
+                    server.mark(sample, "final_page_started", stamp, round_id=round_id)
                 else:
-                    raise HTTPProblem(422, "expected wardrobe pages of 100 at offsets 0 and 100")
-                data = {"items": sample.items[offset:offset + 100], "limit": 100, "offset": offset, "total": 101}
+                    raise HTTPProblem(422, "offset does not continue any issued first page")
+                data = {"items": sample.items[offset:offset + page_size], "limit": page_size, "offset": offset,
+                        "total": len(sample.items)}
             elif self.command == "POST" and (match := WEAR_ROUTE.fullmatch(path)):
                 if match[1] != sample.outfit_id:
                     raise HTTPProblem(409, "outfit does not belong to the active sample")
@@ -233,20 +253,23 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 # This includes the optional share-asset lookup for a first-time outfit.
                 raise HTTPProblem(404, "fixture has no such resource")
-        if path == "/v1/wardrobe-items" and offset == 100:
+        if path == "/v1/wardrobe-items" and offset > 0:
             if sample.delay_ms:
                 time.sleep(sample.delay_ms / 1000)
             with server.changed:
-                server.mark(sample, "final_page_available")
+                server.mark(sample, "final_page_available", round_id=round_id)
             try:
                 self.api_reply(data)
             except (BrokenPipeError, ConnectionResetError):
                 with server.changed:
                     sample.cancelled_final_pages += 1
-                    server.mark(sample, "final_page_cancelled")
+                    server.mark(sample, "final_page_cancelled", round_id=round_id)
                 return
             with server.changed:
-                server.mark(sample, "final_page_sent")
+                server.mark(sample, "final_page_sent", round_id=round_id)
+                wear = sample.times.get("wear_received_ns")
+                if wear is not None and sample.first_page_times[page_size] > wear:
+                    server.mark(sample, "post_wear_final_page_sent", round_id=round_id)
         else:
             self.api_reply(data)
 
