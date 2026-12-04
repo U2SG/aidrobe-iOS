@@ -155,6 +155,14 @@ struct PackingListDetailView: View {
                         }
                     }
                     gapRows(day.gaps)
+                    if !day.reasoning.isEmpty {
+                        DisclosureGroup("搭配依据") {
+                            Text(day.reasoning.joined(separator: "\n"))
+                                .foregroundStyle(Color.secondaryLabel)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.subheadline)
+                    }
                 }
             }
         }

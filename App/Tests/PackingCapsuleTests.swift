@@ -16,7 +16,8 @@ private actor PackingTransport: HTTPTransport {
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = try XCTUnwrap(request.url)
-        XCTAssertEqual(url.path, "/v1/packing-lists")
+        let collection = request.httpMethod == "PATCH" ? url.deletingLastPathComponent() : url
+        XCTAssertEqual(collection.path, "/v1/packing-lists")
         let data: Data
         switch request.httpMethod {
         case "POST":
@@ -24,6 +25,8 @@ private actor PackingTransport: HTTPTransport {
             data = receipt
         case "GET":
             data = Data("[".utf8) + receipt + Data("]".utf8)
+        case "PATCH":
+            data = receipt
         default:
             throw URLError(.unsupportedURL)
         }
@@ -85,7 +88,7 @@ final class PackingCapsuleTests: XCTestCase {
 
     /// A receipt can have clothing on no days, some days or all three. Each
     /// wear reuses the same physical wardrobe, and each omitted day has a gap.
-    private func receipt(wornDays: Set<Int>, cap: Int?) throws -> Data {
+    private func receipt(wornDays: Set<Int>, cap: Int?, meetingReasoning: [String] = []) throws -> Data {
         let scenes = ["casual", "business", "casual"]
         var rows: [[String: Any]] = []
         var gaps: [[String: Any]] = []
@@ -96,9 +99,12 @@ final class PackingCapsuleTests: XCTestCase {
                 gaps.append(["day": day, "category": "shoes", "reason": "缺少适合当天场合的鞋。"])
             }
         }
+        let outfits: [[String: Any]] = meetingReasoning.isEmpty ? [] : [
+            ["day": 2, "occasion": "business", "item_ids": wardrobe, "reasoning": meetingReasoning],
+        ]
         var result: [String: Any] = [
             "packing_list_id": listID, "days": 3, "scenes": scenes, "status": "active", "items": rows,
-            "plan": ["summary": "行李清单", "missing_items": gaps] as [String: Any],
+            "plan": ["summary": "行李清单", "missing_items": gaps, "daily_outfits": outfits] as [String: Any],
         ]
         if let cap { result["max_items"] = cap }
         return try JSONSerialization.data(withJSONObject: result)
@@ -140,10 +146,51 @@ final class PackingCapsuleTests: XCTestCase {
         }
     }
 
+    @MainActor func testReloadShowsPlannerAdviceOnlyOnItsCappedMeetingDay() async throws {
+        let advice = ["商务", "请确认这套搭配的正式程度适合见客户。"]
+        let limits: [Int?] = [nil, 6]
+        for limit in limits {
+            let data = try receipt(wornDays: [1, 2, 3], cap: limit, meetingReasoning: advice)
+            let reopened = makeModel(PackingTransport(receipt: data))
+            await reopened.load()
+            let list = try XCTUnwrap(reopened.list(listID))
+            XCTAssertEqual(list.packingDays.map(\.reasoning), [[], limit == nil ? [] : advice, []])
+        }
+    }
+
+    @MainActor func testPackingTickKeepsAnOmittedPlanOnlyForUnlimitedChecklists() async throws {
+        let limits: [Int?] = [nil, 6]
+        for limit in limits {
+            let data = try receipt(wornDays: [1, 3], cap: limit)
+            let original = try JSONCoding.decoder.decode(Wire.PackingListResponse.self, from: data)
+            var updated = original
+            updated.plan = nil
+            let itemID = wardrobe[0]
+            for index in updated.items.indices where updated.items[index].itemId == itemID {
+                updated.items[index].packed = true
+            }
+            let model = try makeModel(PackingTransport(receipt: JSONCoding.encoder.encode(updated)))
+            model.receive(original)
+            await model.setPacked(true, itemID: itemID, in: listID)
+
+            let saved = try XCTUnwrap(model.list(listID))
+            XCTAssertNil(model.notice)
+            XCTAssertEqual(saved.pieces.first { $0.itemID == itemID }?.isPacked, true)
+            if limit == nil {
+                XCTAssertEqual(saved.plan, original.plan)
+                XCTAssertEqual(saved.packingDays.map(\.id), [1, 2, 3])
+            } else {
+                XCTAssertNil(saved.plan)
+                XCTAssertEqual(saved.packingDays.map(\.id), [1, 3])
+            }
+        }
+    }
+
     @MainActor func testUnconfirmedOrExceededCapDoesNotAdvanceTheNewTripSheet() async throws {
-        var trip = draft()
-        trip.itemLimit = 2
-        for cap: Int? in [nil, 2, 6] {
+        let cases: [(requested: Int, confirmed: Int?)] = [(6, nil), (6, 7), (2, 2)]
+        for (limit, cap) in cases {
+            var trip = draft()
+            trip.itemLimit = limit
             let transport = try PackingTransport(receipt: receipt(wornDays: [1, 2, 3], cap: cap))
             let model = makeModel(transport)
             let created = await model.create(request(trip))

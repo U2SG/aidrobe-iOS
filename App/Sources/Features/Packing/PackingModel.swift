@@ -71,6 +71,7 @@ struct PackingDay: Identifiable {
     let scene: String?
     let items: [Wire.PackingItem]
     let gaps: [Wire.PackingMissingItem]
+    let reasoning: [String]
 }
 
 /// One garment to bring, however many days it is worn.
@@ -95,11 +96,17 @@ extension Wire.PackingListResponse {
     var packingDays: [PackingDay] {
         let itemsByDay = Dictionary(grouping: items, by: \.day)
         let gapsByDay = Dictionary(grouping: plan?.missingItems ?? [], by: \.day)
-        let days = Set(itemsByDay.keys).union(gapsByDay.keys.compactMap { $0 })
+        let outfits = maxItems == nil ? [] : (plan?.dailyOutfits ?? [])
+        let outfitsByDay = Dictionary(grouping: outfits, by: \.day)
+        let days = Set(itemsByDay.keys).union(gapsByDay.keys.compactMap { $0 }).union(outfitsByDay.keys)
         return days.sorted().map { day in
             let rows = itemsByDay[day] ?? []
-            let scene = rows.first?.scene ?? (scenes.isEmpty || day < 1 ? nil : scenes[(day - 1) % scenes.count])
-            return PackingDay(id: day, scene: scene, items: rows, gaps: gapsByDay[day] ?? [])
+            let dailyOutfits = outfitsByDay[day] ?? []
+            let scheduledScene = scenes.isEmpty || day < 1 ? nil : scenes[(day - 1) % scenes.count]
+            return PackingDay(
+                id: day, scene: rows.first?.scene ?? dailyOutfits.first?.occasion ?? scheduledScene,
+                items: rows, gaps: gapsByDay[day] ?? [], reasoning: dailyOutfits.flatMap(\.reasoning)
+            )
         }
     }
 
@@ -196,9 +203,15 @@ final class PackingModel {
             let list = try await api.send(Endpoints.createPackingList(request))
             guard isCurrent else { return nil }
             receive(list)
-            if let limit = request.maxItems, list.maxItems != limit || list.pieces.count > limit {
-                notice = "这份清单未满足所选的 \(limit) 件限制。清单已保存，可关闭后查看。"
-                return nil
+            if let limit = request.maxItems {
+                if list.maxItems != limit {
+                    notice = "清单已保存，但未确认所选的 \(limit) 件上限。可关闭后查看。"
+                    return nil
+                }
+                if list.pieces.count > limit {
+                    notice = "生成的清单超过了 \(limit) 件上限。可关闭后查看清单。"
+                    return nil
+                }
             }
             return list.packingListId
         } catch is CancellationError {
@@ -251,8 +264,10 @@ final class PackingModel {
             do {
                 var saved = try await api.send(Endpoints.updatePackingList(listID, items: lists[current].items))
                 guard isCurrent else { return }
-                // Keep the plan we already have if the update response leaves it out.
-                if saved.plan == nil { saved.plan = confirmed.plan }
+                // Legacy unlimited checklists sometimes omit an unchanged plan on PATCH.
+                if saved.plan == nil, confirmed.maxItems == nil, saved.maxItems == nil {
+                    saved.plan = confirmed.plan
+                }
                 confirmed = saved
                 // Newer ticks are still only local; don't overwrite them with this response.
                 if !unsaved.contains(listID), let latest = lists.firstIndex(where: { $0.packingListId == listID }) {
