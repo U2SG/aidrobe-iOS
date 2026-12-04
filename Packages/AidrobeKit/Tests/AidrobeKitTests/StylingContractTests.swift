@@ -80,6 +80,7 @@ private actor LostStylingResponse {
         #expect(body["item_id"] as? String == StylingFixture.oldItem)
         #expect(body["replacement_item_id"] as? String == StylingFixture.newItem)
         #expect(body["request_id"] as? String == StylingFixture.request)
+        #expect(body["swap_reason"] == nil)
 
         let adopt = try Endpoints.adoptStyling(
             conversationID: StylingFixture.conversation, revision: 2,
@@ -105,7 +106,7 @@ private actor LostStylingResponse {
         }
         let endpoint = try Endpoints.reviseOutfit(
             outfitID: StylingFixture.oldOutfit, itemID: StylingFixture.oldItem,
-            replacementItemID: StylingFixture.newItem, requestID: StylingFixture.request
+            replacementItemID: StylingFixture.newItem, requestID: StylingFixture.request, swapReason: .tooCasual
         )
         await #expect(throws: APIError.network(.networkConnectionLost)) { try await client.send(endpoint) }
         let result = try await client.send(endpoint)
@@ -113,7 +114,9 @@ private actor LostStylingResponse {
         #expect(result.revision == 2)
         #expect(transport.requests.count == 2)
         #expect(transport.requests[0].httpBody == transport.requests[1].httpBody)
-        #expect(try requestBody(transport.requests[1])["request_id"] as? String == StylingFixture.request)
+        let retriedBody = try requestBody(transport.requests[1])
+        #expect(retriedBody["request_id"] as? String == StylingFixture.request)
+        #expect(retriedBody["swap_reason"] as? String == "too_casual")
     }
 
     @Test func conflictDoesNotReplayAndConversationReadKeepsHistorySeparateFromLatest() async throws {

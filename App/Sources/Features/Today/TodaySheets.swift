@@ -6,6 +6,7 @@ struct SwapSheet: View {
     let outfit: Wire.OutfitResponse
     let slot: BoardItem
     let model: TodayModel
+    var offersTooCasualReason = false
     var onRevision: ((Wire.StylingResponse) -> Void)?
     var onConflict: (() async -> Bool)?
     @Environment(AppModel.self) private var app
@@ -14,8 +15,8 @@ struct SwapSheet: View {
     @State private var failure: String?
     @State private var isSaving = false
     @State private var needsReload = false
-    @State private var pendingItemID: String?
-    @State private var requestID = UUID().uuidString
+    @State private var isTooCasualSelected = false
+    @State private var pendingRequest: (itemID: String, reason: Wire.ReviseOutfitRequest.SwapReasonPayload?, id: String)?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: Spacing.control), count: 3)
 
@@ -37,6 +38,14 @@ struct SwapSheet: View {
                             .foregroundStyle(Color.secondaryLabel)
                             .padding(.top, Spacing.tight)
                     } else {
+                        if offersTooCasualReason {
+                            Toggle("原来这件太随意", isOn: $isTooCasualSelected)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.label)
+                                .tint(Color.accent)
+                                .frame(minHeight: 44)
+                                .disabled(isSaving || needsReload)
+                        }
                         LazyVGrid(columns: columns, alignment: .leading, spacing: Spacing.row) {
                             ForEach(candidates, id: \.itemId) { candidate in
                                 Button {
@@ -81,7 +90,7 @@ struct SwapSheet: View {
                     } else {
                         Button("再试一次") {
                             Task {
-                                if let pendingItemID { await save(pendingItemID) }
+                                if let pendingRequest { await save(pendingRequest.itemID) }
                                 else { await load() }
                             }
                         }
@@ -108,14 +117,21 @@ struct SwapSheet: View {
 
     private func save(_ itemID: String) async {
         guard !isSaving, !needsReload else { return }
+        let swapReason: Wire.ReviseOutfitRequest.SwapReasonPayload? =
+            offersTooCasualReason && isTooCasualSelected ? .tooCasual : nil
         // A retry must keep the exact operation id after a lost response.
-        if pendingItemID != itemID { requestID = UUID().uuidString }
-        pendingItemID = itemID
+        let requestID: String
+        if let pendingRequest, pendingRequest.itemID == itemID, pendingRequest.reason == swapReason {
+            requestID = pendingRequest.id
+        } else {
+            requestID = UUID().uuidString
+            pendingRequest = (itemID, swapReason, requestID)
+        }
         isSaving = true
         failure = nil
         defer { isSaving = false }
         do {
-            let result = try await model.swap(slot, to: itemID, in: outfit, requestID: requestID)
+            let result = try await model.swap(slot, to: itemID, in: outfit, requestID: requestID, swapReason: swapReason)
             onRevision?(result)
             dismiss()
         } catch is CancellationError {

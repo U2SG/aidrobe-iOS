@@ -29,3 +29,10 @@ public enum TodayOverrideSelection: Equatable, Sendable {
         return .text(text)
     }
 }
+
+extension Wire.TodayRecommendationResponse {
+    public func offersTooCasualSwapReason(for role: String) -> Bool {
+        let constraints = appliedContext?.constraints ?? context?.constraints ?? []
+        return role == "top" && constraints.contains("formal")
+    }
+}

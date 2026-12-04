@@ -85,13 +85,14 @@ public enum Endpoints {
     }
 
     public static func reviseOutfit(
-        outfitID: String, itemID: String, replacementItemID: String, requestID: String
+        outfitID: String, itemID: String, replacementItemID: String, requestID: String,
+        swapReason: Wire.ReviseOutfitRequest.SwapReasonPayload? = nil
     ) throws -> Endpoint<Wire.StylingResponse> {
         try Endpoint(
             .post,
             "/v1/recommendations/outfits/\(outfitID)/revisions",
             json: Wire.ReviseOutfitRequest(
-                itemId: itemID, replacementItemId: replacementItemID, requestId: requestID
+                itemId: itemID, replacementItemId: replacementItemID, requestId: requestID, swapReason: swapReason
             )
         )
     }
