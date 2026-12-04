@@ -13,6 +13,8 @@ private actor TodayTransport: HTTPTransport {
     private var released = false
     private var started = false
     private var pages: [CheckedContinuation<Void, Never>] = []
+    private var failsWardrobeLoads = false
+    private(set) var firstPageRequests = 0
     private let day: String
     private let holdRecommendation: Bool
 
@@ -25,6 +27,10 @@ private actor TodayTransport: HTTPTransport {
         released = true
         for page in pages { page.resume() }
         pages.removeAll()
+    }
+
+    func failWardrobeLoads() {
+        failsWardrobeLoads = true
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -40,9 +46,11 @@ private actor TodayTransport: HTTPTransport {
                   "items":[{"item_id":"\(Self.shirt)","title":"上装","category":"top"}]}]}
                 """
         case "/v1/wardrobe-items":
+            if failsWardrobeLoads { throw URLError(.notConnectedToInternet) }
             let offset = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .first(where: { $0.name == "offset" })?.value
             if offset == "0" {
+                firstPageRequests += 1
                 body = page(id: "20000000-0000-4000-8000-000000000001", offset: 0)
             } else {
                 if !started {
@@ -140,5 +148,47 @@ final class TodayReadinessTests: XCTestCase {
         XCTAssertFalse(model.isReady)
         XCTAssertTrue(wardrobe.items.isEmpty)
         XCTAssertEqual(wardrobe.phase, .idle)
+    }
+
+    @MainActor func testConcurrentWardrobeLoadsShareTheSameRequest() async {
+        let transport = TodayTransport(day: JournalDay.today)
+        addTeardownBlock { await transport.releasePages() }
+        let (_, wardrobe) = makeModel(using: transport)
+        let first = Task { await wardrobe.load() }
+        guard await XCTWaiter.fulfillment(of: [transport.secondPage], timeout: 10) == .completed else {
+            XCTFail("The first wardrobe load did not reach the held page")
+            return
+        }
+
+        let secondStarted = XCTestExpectation(description: "concurrent wardrobe load invoked")
+        let second = Task {
+            secondStarted.fulfill()
+            await wardrobe.load()
+            XCTAssertEqual(wardrobe.phase, .loaded)
+        }
+        let waiting = await XCTWaiter.fulfillment(of: [secondStarted], timeout: 10)
+        XCTAssertEqual(waiting, .completed)
+        await transport.releasePages()
+        await first.value
+        await second.value
+
+        let firstPageRequests = await transport.firstPageRequests
+        XCTAssertEqual(firstPageRequests, 1)
+        XCTAssertEqual(wardrobe.items.count, 2)
+    }
+
+    @MainActor func testWardrobeReloadFailureKeepsLoadedItems() async {
+        let transport = TodayTransport(day: JournalDay.today)
+        await transport.releasePages()
+        let (_, wardrobe) = makeModel(using: transport)
+        await wardrobe.load()
+        let items = wardrobe.items.map(\.itemId)
+        XCTAssertEqual(items.count, 2)
+
+        await transport.failWardrobeLoads()
+        await wardrobe.load()
+
+        XCTAssertEqual(wardrobe.phase, .loaded)
+        XCTAssertEqual(wardrobe.items.map(\.itemId), items)
     }
 }

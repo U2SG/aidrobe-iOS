@@ -27,8 +27,8 @@ final class WardrobeStore {
 
     private let api: APIClient
     private static let pageSize = 100
-    private var loadID: UUID?
-    var isLoading: Bool { loadID != nil }
+    private var inFlightLoad: (id: UUID, generation: UUID, task: Task<Void, Never>)?
+    var isLoading: Bool { inFlightLoad != nil }
 
     init(api: APIClient) {
         self.api = api
@@ -51,10 +51,22 @@ final class WardrobeStore {
     }
 
     func load() async {
-        let requestID = UUID()
-        loadID = requestID
-        defer { if loadID == requestID { loadID = nil } }
         let generation = AccountLocalData.generation
+        if let inFlightLoad, inFlightLoad.generation == generation {
+            await inFlightLoad.task.value
+            return
+        }
+
+        inFlightLoad?.task.cancel()
+        let requestID = UUID()
+        let task = Task { await loadPages(requestID: requestID, generation: generation) }
+        inFlightLoad = (requestID, generation, task)
+        await task.value
+    }
+
+    private func loadPages(requestID: UUID, generation: UUID) async {
+        defer { if requestID == inFlightLoad?.id { inFlightLoad = nil } }
+        guard requestID == inFlightLoad?.id, generation == AccountLocalData.generation else { return }
         if items.isEmpty { phase = .loading }
         do {
             // Every screen treats a missing id as "no longer in the wardrobe", so
@@ -64,7 +76,7 @@ final class WardrobeStore {
             var offset = 0
             while true {
                 let page = try await api.send(Endpoints.wardrobeItems(limit: Self.pageSize, offset: offset))
-                guard requestID == loadID, generation == AccountLocalData.generation else { return }
+                guard requestID == inFlightLoad?.id, generation == AccountLocalData.generation else { return }
                 loaded += page.items.filter { seen.insert($0.itemId).inserted }
                 offset += page.items.count
                 if page.items.isEmpty || offset >= page.total { break }
@@ -72,7 +84,7 @@ final class WardrobeStore {
             items = loaded
             phase = .loaded
         } catch {
-            guard requestID == loadID, generation == AccountLocalData.generation else { return }
+            guard requestID == inFlightLoad?.id, generation == AccountLocalData.generation else { return }
             if Task.isCancelled {
                 if items.isEmpty { phase = .idle }
                 return
@@ -82,7 +94,8 @@ final class WardrobeStore {
     }
 
     func reset() {
-        loadID = nil
+        inFlightLoad?.task.cancel()
+        inFlightLoad = nil
         items = []
         phase = .idle
     }
