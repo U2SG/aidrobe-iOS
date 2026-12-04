@@ -23,9 +23,55 @@ enum PackingCopy {
         var parts: [String] = []
         if let days = list.days { parts.append("\(days) 天") }
         if let day = Garment.day(list.departureDate) { parts.append("\(day)出发") }
-        if !list.scenes.isEmpty { parts.append(list.scenes.map(scene).joined(separator: "、")) }
+        if let limit = list.maxItems {
+            let count = list.pieces.count
+            parts.append(count <= limit ? "最多带 \(limit) 件" : "上限 \(limit) 件，已超出 \(count - limit) 件")
+        }
+        var seen: Set<String> = []
+        let occasions = list.scenes.filter { seen.insert($0).inserted }
+        if !occasions.isEmpty { parts.append(occasions.map(scene).joined(separator: "、")) }
         return parts.joined(separator: " · ")
     }
+}
+
+/// The unlimited form cycles its selected occasions. With a luggage limit,
+/// each day has an explicit occasion in the API's ordered scenes array.
+struct PackingItinerary {
+    var days: Int
+    var scenes: Set<String> = ["casual"]
+    var limitsItems = false
+    var itemLimit = 6
+    var dayOverrides: [Int: String] = [:]
+
+    private var selectedScenes: [String] {
+        PackingCopy.scenes.map(\.key).filter(scenes.contains)
+    }
+
+    func scene(on day: Int) -> String {
+        if let chosen = dayOverrides[day] { return chosen }
+        let selected = selectedScenes
+        return selected.isEmpty ? "casual" : selected[(day - 1) % selected.count]
+    }
+
+    func request(destination: String, weather: String, departureDate: String?) -> Wire.CreatePackingListRequest {
+        let place = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hint = weather.trimmingCharacters(in: .whitespacesAndNewlines)
+        var request = Wire.CreatePackingListRequest(
+            destination: place.isEmpty ? nil : place, days: days,
+            scenes: limitsItems ? (1...days).map { scene(on: $0) } : selectedScenes,
+            weatherHint: hint.isEmpty ? nil : hint, departureDate: departureDate
+        )
+        if limitsItems { request.maxItems = itemLimit }
+        return request
+    }
+}
+
+struct PackingDay: Identifiable {
+    let id: Int
+    let scene: String?
+    let items: [Wire.PackingItem]
+    let gaps: [Wire.PackingMissingItem]
+    let reasoning: [String]
 }
 
 /// One garment to bring, however many days it is worn.
@@ -45,6 +91,25 @@ struct PackingDesignSource: Identifiable {
 }
 
 extension Wire.PackingListResponse {
+    /// Days without a complete outfit still belong on the itinerary when the
+    /// planner explains the gap. Historical checklists can have no plan at all.
+    var packingDays: [PackingDay] {
+        let itemsByDay = Dictionary(grouping: items, by: \.day)
+        let gapsByDay = Dictionary(grouping: plan?.missingItems ?? [], by: \.day)
+        let outfits = maxItems == nil ? [] : (plan?.dailyOutfits ?? [])
+        let outfitsByDay = Dictionary(grouping: outfits, by: \.day)
+        let days = Set(itemsByDay.keys).union(gapsByDay.keys.compactMap { $0 }).union(outfitsByDay.keys)
+        return days.sorted().map { day in
+            let rows = itemsByDay[day] ?? []
+            let dailyOutfits = outfitsByDay[day] ?? []
+            let scheduledScene = scenes.isEmpty || day < 1 ? nil : scenes[(day - 1) % scenes.count]
+            return PackingDay(
+                id: day, scene: rows.first?.scene ?? dailyOutfits.first?.occasion ?? scheduledScene,
+                items: rows, gaps: gapsByDay[day] ?? [], reasoning: dailyOutfits.flatMap(\.reasoning)
+            )
+        }
+    }
+
     /// Unique garments in first-use order. The list stores one row per day a
     /// piece is worn; it counts as packed only when every row says so.
     var pieces: [PackingPiece] {
@@ -138,19 +203,31 @@ final class PackingModel {
             let list = try await api.send(Endpoints.createPackingList(request))
             guard isCurrent else { return nil }
             receive(list)
+            if let limit = request.maxItems {
+                if list.maxItems != limit {
+                    notice = "清单已保存，但未确认所选的 \(limit) 件上限。可关闭后查看。"
+                    return nil
+                }
+                if list.pieces.count > limit {
+                    notice = "生成的清单超过了 \(limit) 件上限。可关闭后查看清单。"
+                    return nil
+                }
+            }
             return list.packingListId
         } catch is CancellationError {
             return nil
-        } catch let error as APIError where request.conversationId != nil {
+        } catch let error as APIError {
             guard isCurrent else { return nil }
             switch (error.status, error.reason) {
+            case (503, "packing_planner_unavailable"):
+                notice = "暂时无法按件数上限规划行李。可以稍后重试，或关闭件数限制。"
             case (422, "packing_scene_mismatch"):
-                notice = "这套搭配不适合第一天的场合。可以调整行程场合，或回到对话换一套。"
+                notice = "行程里没有适合这套搭配的场合。可以调整逐日安排，或回到对话换一套。"
             case (422, "packing_season_mismatch"):
                 notice = "这套搭配不适合出发时的季节。可以调整出发日期，或回到对话换一套。"
             case (409, "packing_request_conflict"):
                 notice = "这次提交已用于另一份清单。关闭后重新排这趟行程。"
-            case (409, _):
+            case (409, _) where request.conversationId != nil:
                 notice = "这套搭配已有更新。返回对话读取最新版后，再排这趟行程。"
             default:
                 notice = userMessage(for: error)
@@ -187,8 +264,10 @@ final class PackingModel {
             do {
                 var saved = try await api.send(Endpoints.updatePackingList(listID, items: lists[current].items))
                 guard isCurrent else { return }
-                // Keep the plan we already have if the update response leaves it out.
-                if saved.plan == nil { saved.plan = confirmed.plan }
+                // Legacy unlimited checklists sometimes omit an unchanged plan on PATCH.
+                if saved.plan == nil, confirmed.maxItems == nil, saved.maxItems == nil {
+                    saved.plan = confirmed.plan
+                }
                 confirmed = saved
                 // Newer ticks are still only local; don't overwrite them with this response.
                 if !unsaved.contains(listID), let latest = lists.firstIndex(where: { $0.packingListId == listID }) {

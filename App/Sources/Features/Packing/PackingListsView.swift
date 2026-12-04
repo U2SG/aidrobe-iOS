@@ -139,10 +139,9 @@ struct NewTripSheet: View {
     let onCreated: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var destination = ""
-    @State private var days: Int
+    @State private var itinerary: PackingItinerary
     @State private var hasDate = false
     @State private var departure = Date.now
-    @State private var scenes: Set<String> = ["casual"]
     @State private var weather = ""
     @State private var lastRequest: Wire.CreatePackingListRequest?
     @State private var requestID = UUID().uuidString
@@ -154,7 +153,7 @@ struct NewTripSheet: View {
         self.model = model
         self.source = source
         self.onCreated = onCreated
-        _days = State(initialValue: suggestedDays.map { min(14, max(1, $0)) } ?? 3)
+        _itinerary = State(initialValue: PackingItinerary(days: suggestedDays.map { min(14, max(1, $0)) } ?? 3))
     }
 
     var body: some View {
@@ -162,25 +161,48 @@ struct NewTripSheet: View {
             Form {
                 Section {
                     TextField("去哪里（可以不填）", text: $destination)
-                    Stepper("去 \(days) 天", value: $days, in: 1...14)
+                    Stepper("去 \(itinerary.days) 天", value: $itinerary.days, in: 1...14)
                     Toggle("定了出发日期", isOn: $hasDate.animation())
                     if hasDate {
                         DatePicker("出发", selection: $departure, in: Date.now..., displayedComponents: .date)
                     }
                 }
                 Section {
-                    FlowLayout {
-                        ForEach(PackingCopy.scenes, id: \.key) { scene in
-                            Chip(title: scene.title, isSelected: scenes.contains(scene.key)) {
-                                scenes.formSymmetricDifference([scene.key])
+                    Toggle("限制行李件数", isOn: $itinerary.limitsItems)
+                    if itinerary.limitsItems {
+                        Stepper("最多带 \(itinerary.itemLimit) 件", value: $itinerary.itemLimit, in: 1...Int.max)
+                    }
+                } footer: {
+                    if itinerary.limitsItems { Text("同一件衣物穿几天，都只算一件。") }
+                }
+                if itinerary.limitsItems {
+                    Section("每天的场合") {
+                        ForEach(1...itinerary.days, id: \.self) { day in
+                            Picker("第 \(day) 天", selection: Binding(
+                                get: { itinerary.scene(on: day) },
+                                set: { itinerary.dayOverrides[day] = $0 }
+                            )) {
+                                ForEach(PackingCopy.scenes, id: \.key) { scene in
+                                    Text(scene.key == "business" ? "商务（见客户）" : scene.title).tag(scene.key)
+                                }
                             }
                         }
                     }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("会有哪些场合")
-                } footer: {
-                    Text("每天轮流按这些场合来搭。")
+                } else {
+                    Section {
+                        FlowLayout {
+                            ForEach(PackingCopy.scenes, id: \.key) { scene in
+                                Chip(title: scene.title, isSelected: itinerary.scenes.contains(scene.key)) {
+                                    itinerary.scenes.formSymmetricDifference([scene.key])
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } header: {
+                        Text("会有哪些场合")
+                    } footer: {
+                        Text("每天轮流按这些场合来搭。")
+                    }
                 }
                 Section("那边的天气") {
                     TextField("比如：冷、有雨（可以不填）", text: $weather)
@@ -200,7 +222,7 @@ struct NewTripSheet: View {
                         ProgressView()
                     } else {
                         Button("排出来", action: submit)
-                            .disabled(scenes.isEmpty)
+                            .disabled(!itinerary.limitsItems && itinerary.scenes.isEmpty)
                     }
                 }
             }
@@ -211,13 +233,8 @@ struct NewTripSheet: View {
     }
 
     private func submit() {
-        let place = destination.trimmingCharacters(in: .whitespaces)
-        let hint = weather.trimmingCharacters(in: .whitespaces)
-        var request = Wire.CreatePackingListRequest(
-            destination: place.isEmpty ? nil : place,
-            days: days,
-            scenes: PackingCopy.scenes.map(\.key).filter(scenes.contains),
-            weatherHint: hint.isEmpty ? nil : hint,
+        var request = itinerary.request(
+            destination: destination, weather: weather,
             departureDate: hasDate ? PackingModel.calendarDay(departure) : nil
         )
         if let source {

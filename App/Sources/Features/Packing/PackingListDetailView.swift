@@ -23,6 +23,8 @@ struct PackingListDetailView: View {
     private func page(_ list: Wire.PackingListResponse) -> some View {
         let pieces = list.pieces
         let packed = pieces.count { $0.isPacked }
+        let packingDays = list.packingDays
+        let tripGaps = (list.plan?.missingItems ?? []).filter { $0.day == nil }
         return ScrollView {
             VStack(alignment: .leading, spacing: Spacing.section) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -34,15 +36,19 @@ struct PackingListDetailView: View {
                         .font(.subheadline)
                         .foregroundStyle(Color.secondaryLabel)
                 }
-                if pieces.isEmpty {
+                if pieces.isEmpty && packingDays.isEmpty && tripGaps.isEmpty {
                     Text("衣橱里的衣服还不够排出这趟行程。先放进几件上装、下装和鞋，再排一次。")
                         .font(.body)
                         .foregroundStyle(Color.secondaryLabel)
-                } else {
-                    bring(pieces, packed: packed, list: list)
-                    days(list)
                 }
-                missing(list)
+                if !pieces.isEmpty { bring(pieces, packed: packed, list: list) }
+                if !packingDays.isEmpty { days(packingDays) }
+                if !tripGaps.isEmpty {
+                    VStack(alignment: .leading, spacing: Spacing.control) {
+                        SectionHeading(title: "行李提醒")
+                        gapRows(tripGaps)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Spacing.screen)
@@ -123,54 +129,50 @@ struct PackingListDetailView: View {
 
     // MARK: Day by day
 
-    @ViewBuilder private func days(_ list: Wire.PackingListResponse) -> some View {
-        let byDay = Dictionary(grouping: list.items, by: \.day)
+    private func days(_ packingDays: [PackingDay]) -> some View {
         VStack(alignment: .leading, spacing: Spacing.row) {
             SectionHeading(title: "每天怎么穿")
-            ForEach(byDay.keys.sorted(), id: \.self) { day in
-                let rows = byDay[day] ?? []
+            ForEach(packingDays) { day in
                 VStack(alignment: .leading, spacing: Spacing.tight) {
                     HStack(alignment: .firstTextBaseline, spacing: Spacing.tight) {
-                        Text("第 \(day) 天")
+                        Text("第 \(day.id) 天")
                             .font(.display(17, relativeTo: .headline))
                             .foregroundStyle(Color.label)
-                        if let scene = rows.first?.scene {
+                        if let scene = day.scene {
                             Text(PackingCopy.scene(scene))
                                 .font(.subheadline)
                                 .foregroundStyle(Color.tertiaryLabel)
                         }
                     }
-                    HStack(spacing: Spacing.tight) {
-                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                            GarmentImage(url: app.wardrobe.imageURL(row.itemId))
-                                .frame(width: 64, height: 80)
-                                .background(Color.elevatedBackground, in: .rect(cornerRadius: Radius.tile))
-                                .overlay(RoundedRectangle(cornerRadius: Radius.tile).strokeBorder(Color.separator))
+                    if !day.items.isEmpty {
+                        HStack(spacing: Spacing.tight) {
+                            ForEach(Array(day.items.enumerated()), id: \.offset) { _, row in
+                                GarmentImage(url: app.wardrobe.imageURL(row.itemId))
+                                    .frame(width: 64, height: 80)
+                                    .background(Color.elevatedBackground, in: .rect(cornerRadius: Radius.tile))
+                                    .overlay(RoundedRectangle(cornerRadius: Radius.tile).strokeBorder(Color.separator))
+                            }
                         }
+                    }
+                    gapRows(day.gaps)
+                    if !day.reasoning.isEmpty {
+                        DisclosureGroup("搭配依据") {
+                            Text(day.reasoning.joined(separator: "\n"))
+                                .foregroundStyle(Color.secondaryLabel)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.subheadline)
                     }
                 }
             }
         }
     }
 
-    // MARK: Gaps
-
-    /// Kinds the wardrobe has nothing wearable for. The server's reason text is
-    /// not localised, so only the kind is shown.
-    @ViewBuilder private func missing(_ list: Wire.PackingListResponse) -> some View {
-        let kinds = (list.plan?.missingItems ?? []).map(\.category).reduce(into: [String]()) { unique, kind in
-            if !unique.contains(kind) { unique.append(kind) }
-        }
-        if !kinds.isEmpty {
-            VStack(alignment: .leading, spacing: Spacing.control) {
-                SectionHeading(title: "衣橱里还缺")
-                Text(kinds.map(Garment.category).joined(separator: "、"))
-                    .font(.body)
-                    .foregroundStyle(Color.label)
-                Text("这趟有场合用得上，但衣橱里没有能穿的。不一定要买，换个搭法也行。")
-                    .font(.footnote)
-                    .foregroundStyle(Color.tertiaryLabel)
-            }
+    private func gapRows(_ gaps: [Wire.PackingMissingItem]) -> some View {
+        ForEach(Array(gaps.enumerated()), id: \.offset) { _, gap in
+            Text(gap.reason)
+                .font(.subheadline)
+                .foregroundStyle(Color.secondaryLabel)
         }
     }
 }

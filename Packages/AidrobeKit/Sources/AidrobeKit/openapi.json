@@ -9029,6 +9029,11 @@
       "type": "string",
       "format": "uuid",
       "title": "Request Id"
+     },
+     "max_items": {
+      "type": "integer",
+      "minimum": 1.0,
+      "title": "Max Items"
      }
     },
     "type": "object",
@@ -11033,6 +11038,10 @@
      },
      "plan": {
       "$ref": "#/components/schemas/PackingPlan"
+     },
+     "max_items": {
+      "type": "integer",
+      "title": "Max Items"
      }
     },
     "type": "object",
@@ -11053,6 +11062,11 @@
      "reason": {
       "type": "string",
       "title": "Reason"
+     },
+     "day": {
+      "type": "integer",
+      "minimum": 1.0,
+      "title": "Day"
      }
     },
     "type": "object",
