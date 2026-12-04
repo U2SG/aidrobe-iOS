@@ -96,6 +96,7 @@ private struct TodayEmptyPage: View {
 private struct SwapTarget: Identifiable {
     let outfit: Wire.OutfitResponse
     let slot: BoardItem
+    let offersTooCasualReason: Bool
 
     var id: String { outfit.outfitId + slot.slotID }
 }
@@ -150,7 +151,9 @@ private struct TodayPage: View {
         .toast($model.notice)
         .task(id: outfit.outfitId) { await model.loadGeneratedImage(for: outfit.outfitId) }
         .sheet(item: $swapTarget) { target in
-            SwapSheet(outfit: target.outfit, slot: target.slot, model: model)
+            SwapSheet(
+                outfit: target.outfit, slot: target.slot, model: model, offersTooCasualReason: target.offersTooCasualReason
+            )
         }
         .sheet(item: $feedbackOutfit) { outfit in
             FeedbackSheet(outfit: outfit, model: model)
@@ -268,9 +271,16 @@ private struct TodayPage: View {
         } else {
             OutfitBoard(items: items) { slot in
                 guard !model.needsLatestVersion, !model.isRevising, !model.isRefreshing else { return }
-                swapTarget = SwapTarget(outfit: outfit, slot: slot)
+                openSwap(for: slot, in: outfit)
             }
         }
+    }
+
+    private func openSwap(for slot: BoardItem, in outfit: Wire.OutfitResponse) {
+        swapTarget = SwapTarget(
+            outfit: outfit, slot: slot,
+            offersTooCasualReason: model.today?.offersTooCasualSwapReason(for: slot.role) == true
+        )
     }
 
     @ViewBuilder
@@ -374,7 +384,7 @@ private struct TodayPage: View {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(model.boardItems(for: outfit)) { item in
                     Button {
-                        swapTarget = SwapTarget(outfit: outfit, slot: item)
+                        openSwap(for: item, in: outfit)
                     } label: {
                         HStack(spacing: Spacing.row) {
                             Text(Garment.category(item.role))

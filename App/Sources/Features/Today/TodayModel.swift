@@ -314,7 +314,8 @@ final class TodayModel {
     /// The server creates a complete new outfit version, including its Today
     /// association. No local replacement can get ahead of that saved result.
     func swap(
-        _ slot: BoardItem, to itemID: String, in outfit: Wire.OutfitResponse, requestID: String
+        _ slot: BoardItem, to itemID: String, in outfit: Wire.OutfitResponse, requestID: String,
+        swapReason: Wire.ReviseOutfitRequest.SwapReasonPayload?
     ) async throws -> Wire.StylingResponse {
         guard !isRevising, !isRefreshing, !needsLatestVersion else { throw CancellationError() }
         let mutation = UUID()
@@ -324,7 +325,8 @@ final class TodayModel {
         let revised: Wire.StylingResponse
         do {
             revised = try await api.send(Endpoints.reviseOutfit(
-                outfitID: outfit.outfitId, itemID: slot.itemID, replacementItemID: itemID, requestID: requestID
+                outfitID: outfit.outfitId, itemID: slot.itemID, replacementItemID: itemID,
+                requestID: requestID, swapReason: swapReason
             ))
         } catch {
             if accountGeneration == AccountLocalData.generation, (error as? APIError)?.status == 409 {

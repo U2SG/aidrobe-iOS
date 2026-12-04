@@ -58,4 +58,35 @@ import Testing
         let context = try JSONCoding.decoder.decode(Wire.AppliedContextResponse.self, from: Data(body.utf8))
         #expect(TodayOverrideSelection.applied(context, submittedChip: .walk) == .chip(.comfy))
     }
+
+    @Test(arguments: [
+        #"""
+        {"recommendation_date":"2026-12-03","status":"ready",
+         "applied_context":{"source":"chip","chip_id":"meeting","constraints":["formal","comfort"]}}
+        """#,
+        #"""
+        {"recommendation_date":"2026-12-03","status":"ready","context":{"constraints":["formal"]}}
+        """#,
+    ])
+    func formalRecommendationsOfferASwapReasonOnlyForTops(_ body: String) throws {
+        let today = try JSONCoding.decoder.decode(Wire.TodayRecommendationResponse.self, from: Data(body.utf8))
+        #expect(today.offersTooCasualSwapReason(for: "top"))
+        for role in ["outerwear", "bottom", "dress", "shoes", "accessory"] {
+            #expect(!today.offersTooCasualSwapReason(for: role))
+        }
+    }
+
+    @Test(arguments: [
+        #"""
+        {"recommendation_date":"2026-12-03","status":"ready",
+         "applied_context":{"constraints":["comfort"]},"context":{"constraints":["formal"]}}
+        """#,
+        #"""
+        {"recommendation_date":"2026-12-03","status":"ready","context":{"scene":"work"}}
+        """#,
+    ])
+    func topsWithoutAnEffectiveFormalConstraintDoNotOfferASwapReason(_ body: String) throws {
+        let today = try JSONCoding.decoder.decode(Wire.TodayRecommendationResponse.self, from: Data(body.utf8))
+        #expect(!today.offersTooCasualSwapReason(for: "top"))
+    }
 }

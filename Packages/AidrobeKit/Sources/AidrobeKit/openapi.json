@@ -12846,6 +12846,12 @@
       "type": "string",
       "format": "uuid",
       "title": "Request Id"
+     },
+     "swap_reason": {
+      "type": "string",
+      "const": "too_casual",
+      "title": "Swap Reason",
+      "description": "The item being replaced was too casual for this occasion."
      }
     },
     "type": "object",
