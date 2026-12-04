@@ -27,7 +27,8 @@ final class WardrobeStore {
 
     private let api: APIClient
     private static let pageSize = 100
-    private var loadID = UUID()
+    private var loadID: UUID?
+    var isLoading: Bool { loadID != nil }
 
     init(api: APIClient) {
         self.api = api
@@ -52,6 +53,7 @@ final class WardrobeStore {
     func load() async {
         let requestID = UUID()
         loadID = requestID
+        defer { if loadID == requestID { loadID = nil } }
         let generation = AccountLocalData.generation
         if items.isEmpty { phase = .loading }
         do {
@@ -71,12 +73,16 @@ final class WardrobeStore {
             phase = .loaded
         } catch {
             guard requestID == loadID, generation == AccountLocalData.generation else { return }
+            if Task.isCancelled {
+                if items.isEmpty { phase = .idle }
+                return
+            }
             if items.isEmpty { phase = .failed(userMessage(for: error)) }
         }
     }
 
     func reset() {
-        loadID = UUID()
+        loadID = nil
         items = []
         phase = .idle
     }

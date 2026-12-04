@@ -22,21 +22,39 @@ jobs:
         run: swift test
       - name: Metal toolchain (the weather light is a shader)
         run: xcodebuild -downloadComponent MetalToolchain
-      - name: Build app (simulator, unsigned)
+      - name: Build app and run app-hosted tests (simulator)
+        id: simulator
         run: |
           # Keep the log short, but always show compiler errors: the tail alone
           # ends in linker noise and hides which line failed.
           set -o pipefail
-          xcodebuild build \
+          simulator_id=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          print(next(device["udid"] for runtime, devices in json.load(sys.stdin)["devices"].items()
+                     if ".iOS-26-" in runtime for device in devices if device["name"].startswith("iPhone")))
+          ')
+          xcodebuild test \
             -project Aidrobe.xcodeproj -scheme Aidrobe \
-            -destination 'generic/platform=iOS Simulator' \
+            -destination "platform=iOS Simulator,id=$simulator_id" \
+            -resultBundlePath "$RUNNER_TEMP/AidrobeAppTests.xcresult" \
             -skipPackagePluginValidation \
+            -parallel-testing-enabled NO -only-testing:AidrobeAppTests \
             CODE_SIGNING_ALLOWED=NO > build.log 2>&1 || {
-              grep -E "error:" build.log | sort -u | head -n 60
+              grep -E "error:|Test Case .* failed" build.log | sort -u | head -n 60 || true
               tail -n 20 build.log
               exit 1
             }
           tail -n 5 build.log
+      - name: Report app-hosted test cases
+        if: ${{ !cancelled() && steps.simulator.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/AidrobeAppTests.xcresult" |
+            jq -er '
+              [.. | objects | select(.nodeType == "Test Case")] |
+              if length == 0 then error("No app-hosted test cases ran")
+              else .[] | "- \(.result) \(.nodeIdentifier // .name)" end
+            ' | tee -a "$GITHUB_STEP_SUMMARY"
 
   contracts:
     name: Contract snapshot matches backend

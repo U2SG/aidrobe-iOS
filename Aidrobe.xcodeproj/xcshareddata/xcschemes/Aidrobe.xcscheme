@@ -44,6 +44,17 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "9C97DF3D327533FDC2ACA321"
+               BuildableName = "AidrobeAppTests.xctest"
+               BlueprintName = "AidrobeAppTests"
+               ReferencedContainer = "container:Aidrobe.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "AidrobeKitTests"
                BuildableName = "AidrobeKitTests"
                BlueprintName = "AidrobeKitTests"

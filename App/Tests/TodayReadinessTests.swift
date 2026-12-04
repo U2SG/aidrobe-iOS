@@ -1,0 +1,144 @@
+import AidrobeKit
+import Observation
+import XCTest
+@testable import Aidrobe
+
+/// Holds the final wardrobe page while the real APIClient decodes Today and
+/// the real TodayModel handles the wear action.
+private actor TodayTransport: HTTPTransport {
+    static let outfit = "10000000-0000-4000-8000-000000000001"
+    static let shirt = "20000000-0000-4000-8000-000000000002"
+    let secondPage = XCTestExpectation(description: "final wardrobe page requested")
+    let wear = XCTestExpectation(description: "wear request for the visible outfit")
+    private var released = false
+    private var started = false
+    private var pages: [CheckedContinuation<Void, Never>] = []
+    private let day: String
+    private let holdRecommendation: Bool
+
+    init(day: String, holdRecommendation: Bool = false) {
+        self.day = day
+        self.holdRecommendation = holdRecommendation
+    }
+
+    func releasePages() {
+        released = true
+        for page in pages { page.resume() }
+        pages.removeAll()
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let body: String
+        switch url.path {
+        case "/v1/recommendations/today":
+            if holdRecommendation && !released { await withCheckedContinuation { pages.append($0) } }
+            body = """
+                {"recommendation_date":"\(day)","status":"ready","outfits":[{
+                  "outfit_id":"\(Self.outfit)","type":"safe","title":"今日搭配","reason":"合适",
+                  "wear_state":{"worn_date":"\(day)","is_worn":false},
+                  "items":[{"item_id":"\(Self.shirt)","title":"上装","category":"top"}]}]}
+                """
+        case "/v1/wardrobe-items":
+            let offset = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "offset" })?.value
+            if offset == "0" {
+                body = page(id: "20000000-0000-4000-8000-000000000001", offset: 0)
+            } else {
+                if !started {
+                    started = true
+                    secondPage.fulfill()
+                }
+                if !released { await withCheckedContinuation { pages.append($0) } }
+                body = page(id: Self.shirt, offset: 1)
+            }
+        case "/v1/recommendations/feedback-tags":
+            body = #"{"tags":[]}"#
+        case "/v1/recommendations/outfits/\(Self.outfit)/wear":
+            XCTAssertEqual(request.httpMethod, "POST")
+            wear.fulfill()
+            body = #"{"success":true,"worn_date":"\#(day)"}"#
+        default:
+            throw URLError(.unsupportedURL)
+        }
+        return (Data(body.utf8), try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+    }
+
+    private func page(id: String, offset: Int) -> String {
+        """
+        {"items":[{"item_id":"\(id)","title":"衬衫","display_name":"亚麻衬衫","category":"top",
+         "color_main":"white","status":"wearable","fit_status":"unknown","cutout_status":"ready",
+         "cover_image_url":"https://images.example.test/shirt.png"}],"limit":100,"offset":\(offset),"total":2}
+        """
+    }
+}
+
+final class TodayReadinessTests: XCTestCase {
+    @MainActor private func makeModel(using transport: TodayTransport) -> (TodayModel, WardrobeStore) {
+        let api = APIClient(
+            environment: AppEnvironment(stage: .development, apiBaseURL: URL(string: "https://api.example.test")!, devUserID: "test"),
+            tokens: TokenStore(store: InMemorySecureStore()), transport: transport
+        )
+        let wardrobe = WardrobeStore(api: api)
+        return (TodayModel(api: api, wardrobe: wardrobe), wardrobe)
+    }
+
+    @MainActor func testReadyCardCanRecordWearWhileWardrobeIsStillPaging() async throws {
+        let day = JournalDay.today
+        let transport = TodayTransport(day: day)
+        addTeardownBlock { await transport.releasePages() }
+        let (model, wardrobe) = makeModel(using: transport)
+        let published = XCTestExpectation(description: "Today recommendation published")
+        withObservationTracking {
+            _ = model.today
+        } onChange: {
+            published.fulfill()
+        }
+        let loading = Task { await model.load() }
+        let ready = await XCTWaiter.fulfillment(of: [transport.secondPage, published], timeout: 10)
+        guard ready == .completed else {
+            XCTFail("Today waited for the held wardrobe page")
+            return
+        }
+
+        XCTAssertEqual(model.phase, .loaded)
+        XCTAssertTrue(model.isReady)
+        let outfit = try XCTUnwrap(model.outfits.first)
+        XCTAssertEqual(model.boardItems(for: outfit).first?.name, "上装")
+        XCTAssertNil(model.boardItems(for: outfit).first?.imageURL)
+        XCTAssertTrue(model.isPreparingShare(for: outfit))
+        XCTAssertEqual(wardrobe.phase, .loading)
+        XCTAssertTrue(wardrobe.items.isEmpty, "A partial page must not become an authoritative wardrobe")
+        XCTAssertTrue(model.canSetWorn(true, for: outfit.outfitId, on: day))
+
+        let mark = Task { await model.setWorn(true, for: outfit.outfitId, on: day) }
+        let posted = await XCTWaiter.fulfillment(of: [transport.wear], timeout: 10)
+        XCTAssertEqual(posted, .completed)
+        await transport.releasePages()
+        await loading.value
+        await mark.value
+        XCTAssertTrue(model.wear.isWorn(outfit.outfitId, deviceDay: day))
+        XCTAssertEqual(wardrobe.phase, .loaded)
+        XCTAssertEqual(wardrobe.items.count, 2)
+        XCTAssertFalse(model.isPreparingShare(for: outfit))
+        XCTAssertEqual(model.boardItems(for: outfit).first?.name, "亚麻衬衫")
+        XCTAssertEqual(model.boardItems(for: outfit).first?.imageURL?.lastPathComponent, "shirt.png")
+    }
+
+    @MainActor func testSignOutDuringLoadDiscardsTheOldRecommendationAndWardrobe() async {
+        let transport = TodayTransport(day: JournalDay.today, holdRecommendation: true)
+        let (model, wardrobe) = makeModel(using: transport)
+        let loading = Task { await model.load() }
+        let waiting = await XCTWaiter.fulfillment(of: [transport.secondPage], timeout: 10)
+        XCTAssertEqual(waiting, .completed)
+        wardrobe.reset()
+        AccountLocalData.clear()
+        loading.cancel()
+        await transport.releasePages()
+        await loading.value
+        XCTAssertNil(model.today)
+        XCTAssertFalse(model.isReady)
+        XCTAssertTrue(wardrobe.items.isEmpty)
+        XCTAssertEqual(wardrobe.phase, .idle)
+    }
+}
