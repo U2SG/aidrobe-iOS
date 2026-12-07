@@ -33,7 +33,7 @@ Structured hydration returned one weather context (2026-12-07, Shenzhen, daily f
 
 ## iOS Simulator
 
-- Device: iPhone 18 Pro Simulator
+- Device: iPhone 17 Simulator
 - Test: `RealDataSimulatorUITests.testKDurableRestoredCanonicalAnswerAndWeather`
 - Result: 1 passed, 0 failures, 0 skipped; 37.054 seconds
 - Result bundle: `.build/ios-canonical-live-restore-20261207-run3.xcresult`
