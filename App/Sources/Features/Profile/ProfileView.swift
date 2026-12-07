@@ -28,7 +28,7 @@ struct ProfileView: View {
                 Text("在手机上完成，照片不会为此上传，原图始终保留。")
             }
             Section {
-                Button("退出登录", role: .destructive) { app.signOut() }
+                Button("退出登录", role: .destructive) { Task { await app.signOut() } }
             }
         }
         .listRowSeparatorTint(Color.separator)

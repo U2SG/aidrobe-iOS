@@ -26,6 +26,7 @@
 		4B738A3B270BDB5F6B7D2E09 /* AidrobeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D210CA35601FEB21C4D7A511 /* AidrobeApp.swift */; };
 		4C0BA20B498B2E5271F1B233 /* ProfileModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AEC3134D3C93DEF3BDE8091 /* ProfileModel.swift */; };
 		508550A0865E390E278FA659 /* AlbumScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7B1E90D3B3033258F498F52 /* AlbumScanView.swift */; };
+		53D9A86F0C1F51C4AF6E26DB /* DurableAskViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1138764F358426D417339A2B /* DurableAskViews.swift */; };
 		5A54C2BF4C4B9FE167736A02 /* AskPhotoImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAFCBFCABC028055FD092B5C /* AskPhotoImport.swift */; };
 		5C0C3B79ACF066F7F7B37AD7 /* AidrobeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 0730BC3AB439776772100C62 /* AidrobeKit */; };
 		62B421215558DCBB4C11386C /* PackingListsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AD06459FDBCD47AB94C1F02 /* PackingListsView.swift */; };
@@ -47,6 +48,7 @@
 		C268298B6B8AC55AA9D1D612 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E2559DA0C635E0639F94262 /* RootView.swift */; };
 		C2E4C587988D1E6B0781D099 /* GarmentImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88F0A220DA8F46419E1AB257 /* GarmentImage.swift */; };
 		C75C4F50B3E3D63AF3F0517C /* OnboardingFlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D7D2EF10AE168316588D79A /* OnboardingFlowView.swift */; };
+		D20C9E347D99416A282AFE23 /* DurableAskController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A81EDC9D61FAFD4C74EB449 /* DurableAskController.swift */; };
 		D55A5CFF2106AA156751F745 /* ImportDemo.swift in Sources */ = {isa = PBXBuildFile; fileRef = E636373E92357B9B4DA9EB71 /* ImportDemo.swift */; };
 		D5D5C08A03BBC7FDED0C22C1 /* PackingListDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 918A2565D01694F9DC896818 /* PackingListDetailView.swift */; };
 		E070D5DFEF3476D07812B928 /* InsightsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97D8C947AD350885E271FB8F /* InsightsModel.swift */; };
@@ -54,6 +56,7 @@
 		E7A3D7C5895AC33347E0B4D2 /* InsightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24A775BD53C5838DA407C7DD /* InsightsView.swift */; };
 		E9896DB0D562D55FB5F5E9A4 /* AskView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F038BBD453873CAB8D0919C6 /* AskView.swift */; };
 		EAEB02680F20C50D3BC12EFC /* WeatherLight.metal in Sources */ = {isa = PBXBuildFile; fileRef = 3A6D5FF09EB7BCB14C4466FC /* WeatherLight.metal */; };
+		F343103F21D5176B0F79539A /* DurableAskIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F962429BC3C8D05922AD535C /* DurableAskIntegrationTests.swift */; };
 		F5FF25B794BEC745F9EAD1AE /* SubjectLiftLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01EC21FD09F2E7EC8B2F8A62 /* SubjectLiftLab.swift */; };
 		F7E15ED5F38BF3121ECD9576 /* WardrobeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA534CB73E3108CA3F87E4E9 /* WardrobeStore.swift */; };
 		FBFA0F1041DA2F131C402C10 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90100721EC7C17A012A33113 /* Components.swift */; };
@@ -82,7 +85,9 @@
 		099E0BD64A4A33AF42DC1637 /* OutfitRecordView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutfitRecordView.swift; sourceTree = "<group>"; };
 		0AD06459FDBCD47AB94C1F02 /* PackingListsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PackingListsView.swift; sourceTree = "<group>"; };
 		0EA80A62A0BE6725D5D0A4E5 /* AskModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskModel.swift; sourceTree = "<group>"; };
+		1138764F358426D417339A2B /* DurableAskViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DurableAskViews.swift; sourceTree = "<group>"; };
 		176970B58F7ED0903BB76179 /* ShouldIBuyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShouldIBuyView.swift; sourceTree = "<group>"; };
+		1A81EDC9D61FAFD4C74EB449 /* DurableAskController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DurableAskController.swift; sourceTree = "<group>"; };
 		24A775BD53C5838DA407C7DD /* InsightsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsightsView.swift; sourceTree = "<group>"; };
 		2D99093DC0B7E362A768CD42 /* MemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryView.swift; sourceTree = "<group>"; };
 		3180A8492D7D9ED80704364A /* AidrobeUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AidrobeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -129,6 +134,7 @@
 		F22E49B3F3EAC75AE36FDDB1 /* ImportFlowModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportFlowModel.swift; sourceTree = "<group>"; };
 		F3A865C1CD5731F7DD19FCAB /* PackingModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PackingModel.swift; sourceTree = "<group>"; };
 		F7B1E90D3B3033258F498F52 /* AlbumScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumScanView.swift; sourceTree = "<group>"; };
+		F962429BC3C8D05922AD535C /* DurableAskIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DurableAskIntegrationTests.swift; sourceTree = "<group>"; };
 		FAFCBFCABC028055FD092B5C /* AskPhotoImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskPhotoImport.swift; sourceTree = "<group>"; };
 		FE7A6B0F2E23B76C560624D1 /* FavoriteOutfitsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoriteOutfitsView.swift; sourceTree = "<group>"; };
 		FEFE39D7A23B90AE77A4A6DE /* Aidrobe.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Aidrobe.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -166,6 +172,7 @@
 		2F598026847653CC1FE52A88 /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				F962429BC3C8D05922AD535C /* DurableAskIntegrationTests.swift */,
 				858DD5E81C86E6468C85AF06 /* TodayReadinessTests.swift */,
 			);
 			path = Tests;
@@ -250,6 +257,8 @@
 				FAFCBFCABC028055FD092B5C /* AskPhotoImport.swift */,
 				73D91470B5C03AE691E963A1 /* AskProgressRail.swift */,
 				F038BBD453873CAB8D0919C6 /* AskView.swift */,
+				1A81EDC9D61FAFD4C74EB449 /* DurableAskController.swift */,
+				1138764F358426D417339A2B /* DurableAskViews.swift */,
 			);
 			path = Ask;
 			sourceTree = "<group>";
@@ -535,6 +544,8 @@
 				95088BE4DF1ECFA17B00A38D /* AskProgressRail.swift in Sources */,
 				E9896DB0D562D55FB5F5E9A4 /* AskView.swift in Sources */,
 				FBFA0F1041DA2F131C402C10 /* Components.swift in Sources */,
+				D20C9E347D99416A282AFE23 /* DurableAskController.swift in Sources */,
+				53D9A86F0C1F51C4AF6E26DB /* DurableAskViews.swift in Sources */,
 				AA788B3B3DAE1EAD766BD918 /* FavoriteOutfitsView.swift in Sources */,
 				C2E4C587988D1E6B0781D099 /* GarmentImage.swift in Sources */,
 				D55A5CFF2106AA156751F745 /* ImportDemo.swift in Sources */,
@@ -577,6 +588,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F343103F21D5176B0F79539A /* DurableAskIntegrationTests.swift in Sources */,
 				757256E3BBF2F8F8CBCBC81D /* TodayReadinessTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

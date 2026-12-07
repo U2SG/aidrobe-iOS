@@ -191,6 +191,7 @@ enum AccountLocalData {
     @MainActor static func clear() {
         generation = UUID()
         ConversationBookmark.clearAll()
+        DurableThreadFileStore.clearDefaultDirectorySynchronously()
         for key in [purchaseHistoryKey, wornTodayKey, placeNameKey, ImportFlowModel.pendingKey, AlbumScanModel.ledgerKey] {
             UserDefaults.standard.removeObject(forKey: key)
         }

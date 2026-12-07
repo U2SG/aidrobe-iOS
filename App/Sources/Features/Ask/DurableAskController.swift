@@ -1,0 +1,865 @@
+import AidrobeKit
+import Foundation
+import SwiftUI
+
+/// Bridges the serialized `DurableThreadSession` actor to SwiftUI (`@MainActor`),
+/// wiring capabilities discovery, native `ui.focus_garment_slot` routing,
+/// domain-commit status, worker activity/subagent progress, and cross-device interrupts.
+@MainActor
+@Observable
+final class DurableAskController {
+    enum Availability: Equatable {
+        case unknown
+        case unavailable
+        case upgradeRequired(serverDigest: String)
+        case available(CapabilitiesResponse)
+    }
+
+    struct ResolvedDurableAnswer: Equatable, Sendable {
+        let conversationID: String?
+        let answerID: String?
+        let question: String?
+        let text: String
+        let itemRefs: [String]
+        let styling: Wire.StylingResponse?
+        let weatherContexts: [Wire.AskWeatherContext]
+        let tripIntent: Wire.AskTripIntent?
+    }
+
+    /// UI-only representation of the user's submitted turn. The Run ID is
+    /// the same one passed to the existing durable admission path.
+    struct SubmittedTurn: Equatable {
+        let runID: String
+        let question: String
+        let previousAnswerID: String?
+        let previousMessageIDs: Set<String>
+        let previousCommitID: String?
+    }
+
+    private(set) var submittedTurn: SubmittedTurn?
+    private(set) var availability: Availability = .unknown
+    private(set) var capabilities: CapabilitiesResponse?
+    private(set) var snapshot: DurableSessionSnapshot?
+    private(set) var focusedGarmentID: String?
+    private(set) var focusRequestNonce = UUID()
+    private(set) var cancellingRunIDs: Set<String> = []
+    private(set) var actionError: String?
+    private(set) var isSending = false
+    private var isRetryingPending = false
+    private var submissionAdmissionFailed = false
+    private(set) var isInvalidated = false
+    private(set) var activeThreadID: String?
+    private(set) var activeConversationID: String?
+    private(set) var resolvedAnswer: ResolvedDurableAnswer?
+    private(set) var isResolvingAnswer = false
+    private(set) var answerResolutionError: String?
+    /// Controls whether `AskView` is currently on screen so `ui.focus_garment_slot`
+    /// only acknowledges focus when the garment view is actually visible.
+    var isViewVisible = false
+
+    let client: DurableAPIClient
+    private let api: APIClient
+    private let storage: any DurableThreadStorage
+    private let wardrobe: WardrobeStore
+    private let serverURL: URL
+    private let accountID: String
+    private let sessionConfig: DurableThreadSession.Configuration
+    let accountGeneration = AccountLocalData.generation
+
+    private var session: DurableThreadSession?
+    private var updatesTask: Task<Void, Never>?
+    private var focusClearTask: Task<Void, Never>?
+    private var invalidationTask: Task<Void, Never>?
+    private var answerResolutionTask: Task<Void, Never>?
+    private var lastResolvedAnswerKey: String?
+    private var requestedWardrobeRefreshForIDs: Set<String> = []
+
+    private var isActiveAccount: Bool {
+        !isInvalidated && accountGeneration == AccountLocalData.generation
+    }
+
+    /// Optional hook to verify whether a garment is part of the currently displayed styling outfit.
+    var visibleStylingItemIDs: () -> Set<String> = { [] }
+    /// Hook reusing `AskModel.garments(ids:snapshots:)` to resolve server item IDs into `AskGarment`s.
+    var resolveGarments: ([String]) -> [AskGarment] = { _ in [] }
+    /// Hook notified when a confirmed `ask_conversation` is resolved so `AskModel` renders the canonical Q&A immediately.
+    var onConfirmedConversation: ((_ conversationID: String, _ answerID: String?, _ prefetched: Wire.AskConversationResponse?) async -> Void)?
+
+    init(
+        api: APIClient,
+        wardrobe: WardrobeStore,
+        accountID: String,
+        streamingTransport: any HTTPStreamingTransport = URLSessionStreamingTransport(),
+        storage: any DurableThreadStorage = DurableThreadFileStore.shared,
+        configuration: DurableThreadSession.Configuration = .init()
+    ) {
+        self.api = api
+        self.client = DurableAPIClient(api: api, streamingTransport: streamingTransport)
+        self.storage = storage
+        self.wardrobe = wardrobe
+        self.serverURL = api.apiBaseURL
+        self.accountID = accountID
+        self.sessionConfig = configuration
+    }
+
+    // MARK: - Derived UI Properties
+
+    var connectionState: DurableConnectionState {
+        if case let .upgradeRequired(digest) = availability {
+            return .upgradeRequired(serverDigest: digest)
+        }
+        return snapshot?.connectionState ?? .idle
+    }
+
+    var isDurableAskActive: Bool {
+        if case let .available(caps) = availability { return caps.supportsAsk }
+        return false
+    }
+
+    var domainCommit: DomainCommitProjection? {
+        snapshot?.projection.domainCommit
+    }
+
+    /// Suppresses duplicate write buttons while a domain commit is `pending_sync` or `reconciling`.
+    var suppressesDomainWrites: Bool {
+        domainCommit?.status.suppressesWrites == true
+    }
+
+    var recommendedItemIDs: [String] {
+        snapshot?.projection.recommendedItemIds ?? []
+    }
+
+    var recommendedGarments: [AskGarment] {
+        resolveGarments(recommendedItemIDs)
+    }
+
+    var projectedMessages: [ProjectedMessage] {
+        snapshot?.projection.messages ?? []
+    }
+
+    /// Identifies the server's generic commit acknowledgement on `TEXT_MESSAGE_CONTENT`.
+    /// Preserved strictly as progress/commit metadata, never rendered as the final user-facing answer.
+    static func isGenericSavedAck(_ content: String) -> Bool {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ["已保存这条回答。", "已保存这条回答", "Answer saved."].contains(trimmed) { return true }
+        // Exact server-generated acknowledgement grammars from decision_narrative
+        // and grounded_text. Never remove an arbitrary prefix of real prose.
+        return [
+            #"^已保存这条回答。建议中引用的衣物包括[^。\r\n]+。$"#,
+            #"^本次搭配建议已保存，关联了 [0-9]+ 件已核实的衣物。$"#,
+            #"^Answer saved\. Referenced wardrobe items include [^.\r\n]+[.]$"#,
+            #"^The recommendation has been saved with [0-9]+ verified wardrobe items\.$"#
+        ].contains { trimmed.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    /// Generic commit acknowledgement preserved as commit metadata only.
+    var commitAckMetadata: String? {
+        projectedMessages.last { $0.role == "assistant" && Self.isGenericSavedAck($0.content) }?.content
+    }
+
+    /// User-facing streamed messages excluding generic commit acknowledgements.
+    /// Real streamed narratives and Track B error prefixes remain visible verbatim.
+    var visibleProjectedMessages: [ProjectedMessage] {
+        projectedMessages.filter { msg in
+            guard msg.role == "user" || msg.role == "assistant" else { return false }
+            if msg.role == "assistant", Self.isGenericSavedAck(msg.content) { return false }
+            return true
+        }
+    }
+
+    var confirmedConversationID: String? {
+        domainCommit?.askConversationRevision?.aggregateId
+    }
+
+    var confirmedAnswerID: String? {
+        snapshot?.projection.answerId
+    }
+
+    /// Active and recent runs sorted stably for the Worker Activity & Subagent section.
+    var runs: [ProjectedRun] {
+        guard let map = snapshot?.projection.runs else { return [] }
+        return map.values.sorted { lhs, rhs in
+            if lhs.isTerminal != rhs.isTerminal { return !lhs.isTerminal }
+            return (lhs.endSeqId ?? Int64.max, lhs.runId) < (rhs.endSeqId ?? Int64.max, rhs.runId)
+        }
+    }
+
+    var activeRuns: [ProjectedRun] {
+        runs.filter { !$0.isTerminal }
+    }
+
+    var submittedTurnAwaitingProjection: Bool {
+        guard let turn = submittedTurn else { return false }
+        return confirmedAnswerID == turn.previousAnswerID && domainCommit?.id == turn.previousCommitID
+    }
+
+    var submittedRun: ProjectedRun? {
+        submittedTurn.flatMap { turn in runs.first { $0.runId == turn.runID } }
+    }
+
+    /// Admission success is not completion. Keep the composer guarded until
+    /// a real terminal event arrives, or a definitive admission failure.
+    var hasUnsettledSubmission: Bool {
+        guard submittedTurn != nil else { return false }
+        if let submittedRun { return !submittedRun.isTerminal }
+        return isSending || !submissionAdmissionFailed || snapshot?.hasPendingRunIntent == true
+    }
+
+    private var isDurableAskCompatibleForSubmission: Bool {
+        if case .upgradeRequired = availability { return false }
+        return true
+    }
+
+    var canSubmitQuestion: Bool {
+        guard isActiveAccount, isDurableAskCompatibleForSubmission, !isSending, !isRetryingPending, !suppressesDomainWrites else { return false }
+        if snapshot?.isThreadUnavailable == true { return true }
+        return !hasUnsettledSubmission && !isResolvingAnswer && snapshot?.hasPendingRunIntent != true
+            && activeInterruptedRun == nil && activeRuns.isEmpty
+            && !runs.contains { !$0.pendingToolCallIds.isEmpty }
+    }
+
+    /// Do not replay the prior turn's narrative while a follow-up is working.
+    var currentTurnProjectedMessages: [ProjectedMessage] {
+        guard let submittedTurn else { return visibleProjectedMessages }
+        return visibleProjectedMessages.filter { !submittedTurn.previousMessageIDs.contains($0.id) }
+    }
+
+    /// Non-nil when the thread has a pending cross-device interrupt awaiting user decision.
+    /// Automatically clears to `nil` when `durable.interrupt.resolved` arrives from any device.
+    var activeInterruptedRun: ProjectedRun? {
+        snapshot?.projection.latestPendingInterruptedRun
+    }
+
+    // MARK: - Capabilities & Lifecycle
+
+    func probeCapabilities() async {
+        guard isActiveAccount else { return }
+        if case .available = availability { return }
+        if case .upgradeRequired = availability { return }
+        do {
+            let caps = try await client.getCapabilities(productCode: DurableProtocol.productCode)
+            guard isActiveAccount else { return }
+            do {
+                try caps.requireCompatibleSchema()
+                capabilities = caps
+                availability = .available(caps)
+            } catch let DurableError.schemaDigestMismatch(_, actual) {
+                availability = .upgradeRequired(serverDigest: actual)
+            }
+        } catch let DurableError.schemaDigestMismatch(_, actual) {
+            guard isActiveAccount else { return }
+            availability = .upgradeRequired(serverDigest: actual)
+        } catch {
+            guard isActiveAccount else { return }
+            // 404/503 or offline: silently keep legacy /v1/ask path unaffected.
+            availability = .unavailable
+        }
+    }
+
+    /// Resolves a business `ask_conversation` ID through persisted Durable bindings to its
+    /// actual Durable `thread_id` and resumes that Thread. NEVER uses a business conversation
+    /// UUID as a Durable Thread ID.
+    func attachConversation(id conversationID: String) async {
+        guard isActiveAccount else { return }
+        let binding = try? await storage.loadConversationBinding(
+            serverURL: serverURL.absoluteString,
+            accountId: accountID,
+            productCode: DurableProtocol.productCode,
+            conversationId: conversationID
+        )
+        guard isActiveAccount else { return }
+        guard let binding else {
+            // No Durable Thread bound to this business conversation: stay detached with zero 404 requests.
+            if session != nil {
+                await detach()
+            }
+            activeConversationID = conversationID
+            return
+        }
+        activeConversationID = conversationID
+        if activeThreadID == binding.threadId, session != nil, snapshot?.isThreadUnavailable != true {
+            return
+        }
+        await attachThread(id: binding.threadId, createIfNew: false)
+        if isActiveAccount {
+            activeConversationID = conversationID
+        }
+    }
+
+    /// Opens an existing Thread (single subscription from persisted applied cursor, D-26).
+    func attachThread(id threadID: String, createIfNew: Bool = false, preservingSubmission: Bool = false) async {
+        guard isActiveAccount else { return }
+        if activeThreadID == threadID, session != nil { return }
+
+        let expectedSubmissionID = preservingSubmission ? submittedTurn?.runID : nil
+        await detach(preservingSubmission: preservingSubmission)
+        guard isActiveAccount,
+              !preservingSubmission || submittedTurn?.runID == expectedSubmissionID else { return }
+        activeThreadID = threadID
+
+        let scope = DurableThreadScope(
+            serverURL: serverURL,
+            accountId: accountID,
+            productCode: DurableProtocol.productCode,
+            threadId: threadID
+        )
+
+        let focusExecutor = FocusGarmentSlotExecutor { [weak self] itemID in
+            await self?.handleFocusGarmentTool(itemID: itemID) ?? .declined
+        }
+        let registry = FrontendToolRegistry(executors: [focusExecutor])
+
+        let newSession = DurableThreadSession(
+            scope: scope,
+            client: client,
+            storage: storage,
+            toolRegistry: registry,
+            configuration: sessionConfig
+        )
+        session = newSession
+
+        updatesTask = Task { [weak self] in
+            let stream = await newSession.updates()
+            for await nextSnapshot in stream {
+                guard let self, !Task.isCancelled, self.isActiveAccount, self.session === newSession else { return }
+                self.applySnapshot(nextSnapshot)
+            }
+        }
+
+        _ = try? await newSession.refreshToolCatalog()
+        guard isActiveAccount, session === newSession else {
+            await newSession.invalidate()
+            return
+        }
+
+        do {
+            if createIfNew {
+                _ = try await newSession.createThread()
+            } else {
+                try await newSession.open()
+            }
+            guard isActiveAccount, session === newSession else {
+                await newSession.invalidate()
+                return
+            }
+        } catch let DurableError.schemaDigestMismatch(_, actual) {
+            guard isActiveAccount, session === newSession else { return }
+            availability = .upgradeRequired(serverDigest: actual)
+        } catch {
+            guard isActiveAccount, session === newSession else { return }
+            actionError = Self.displayMessage(for: error)
+        }
+    }
+
+    func enterBackground() async {
+        isViewVisible = false
+        guard isActiveAccount, let currentSession = session else { return }
+        await currentSession.enterBackground()
+        guard isActiveAccount, session === currentSession else { return }
+        applySnapshot(await currentSession.currentSnapshot())
+    }
+
+    func enterForeground() async {
+        guard isActiveAccount else { return }
+        isViewVisible = true
+        guard let currentSession = session else { return }
+        do {
+            try await currentSession.enterForeground()
+        } catch let DurableError.schemaDigestMismatch(_, actual) {
+            guard isActiveAccount, session === currentSession else { return }
+            availability = .upgradeRequired(serverDigest: actual)
+        } catch {
+            guard isActiveAccount, session === currentSession else { return }
+            actionError = Self.displayMessage(for: error)
+        }
+    }
+
+    func detach(preservingSubmission: Bool = false) async {
+        if !preservingSubmission {
+            submittedTurn = nil
+            submissionAdmissionFailed = false
+            isSending = false
+        }
+        updatesTask?.cancel()
+        updatesTask = nil
+        focusClearTask?.cancel()
+        focusClearTask = nil
+        answerResolutionTask?.cancel()
+        answerResolutionTask = nil
+        if let existing = session {
+            session = nil
+            await existing.close()
+        }
+        activeThreadID = nil
+        activeConversationID = nil
+        snapshot = nil
+        resolvedAnswer = nil
+        isResolvingAnswer = false
+        answerResolutionError = nil
+        lastResolvedAnswerKey = nil
+        cancellingRunIDs.removeAll()
+        focusedGarmentID = nil
+        actionError = nil
+        if !preservingSubmission { isSending = false }
+    }
+
+    /// Permanently tears down this controller for sign-out, token expiry, account deletion,
+    /// or clear-data. Stops live subscriptions and drains in-flight storage writes BEFORE
+    /// local storage deletion. Never POSTs `/cancel`. Idempotent across repeated or concurrent calls.
+    func invalidateForAccountChange() async {
+        if let existingTask = invalidationTask {
+            await existingTask.value
+            return
+        }
+        isInvalidated = true
+        submittedTurn = nil
+        submissionAdmissionFailed = false
+        isViewVisible = false
+        updatesTask?.cancel()
+        updatesTask = nil
+        focusClearTask?.cancel()
+        focusClearTask = nil
+        answerResolutionTask?.cancel()
+        answerResolutionTask = nil
+
+        let existingSession = session
+        session = nil
+        activeThreadID = nil
+        activeConversationID = nil
+        snapshot = nil
+        resolvedAnswer = nil
+        isResolvingAnswer = false
+        answerResolutionError = nil
+        lastResolvedAnswerKey = nil
+        capabilities = nil
+        availability = .unknown
+        cancellingRunIDs.removeAll()
+        focusedGarmentID = nil
+        actionError = nil
+        isSending = false
+        requestedWardrobeRefreshForIDs.removeAll()
+
+        let task = Task<Void, Never> { @MainActor in
+            if let existingSession {
+                await existingSession.invalidate()
+            }
+        }
+        invalidationTask = task
+        await task.value
+    }
+
+    // MARK: - User Actions
+
+    @discardableResult
+    func sendQuestion(_ question: String) async -> Bool {
+        guard canSubmitQuestion else { return false }
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2000 else { return false }
+
+        let runID = UUID().uuidString
+        let needsThread = session == nil || snapshot?.isThreadUnavailable == true
+        submittedTurn = SubmittedTurn(
+            runID: runID, question: trimmed,
+            previousAnswerID: needsThread ? nil : confirmedAnswerID,
+            previousMessageIDs: needsThread ? [] : Set(projectedMessages.map(\.id)),
+            previousCommitID: needsThread ? nil : domainCommit?.id
+        )
+        submissionAdmissionFailed = false
+        isSending = true
+        actionError = nil
+        defer { if submittedTurn?.runID == runID { isSending = false } }
+
+        if needsThread {
+            await attachThread(id: UUID().uuidString, createIfNew: true, preservingSubmission: true)
+        }
+        guard isActiveAccount, submittedTurn?.runID == runID,
+              let currentSession = session else { return false }
+        if actionError != nil || !isDurableAskCompatibleForSubmission {
+            submissionAdmissionFailed = true
+            return false
+        }
+        do {
+            _ = try await currentSession.sendAsk(question: trimmed, runId: runID)
+            return isActiveAccount && submittedTurn?.runID == runID
+        } catch DurableError.notFound {
+            // Definitive 404: provision a new Thread, never replay an uncertain
+            // admission. The visible question remains the same across recovery.
+            guard isActiveAccount, session === currentSession, submittedTurn?.runID == runID else { return false }
+            if let staleConversationID = activeConversationID {
+                try? await storage.removeConversationBinding(
+                    serverURL: serverURL.absoluteString,
+                    accountId: accountID,
+                    productCode: DurableProtocol.productCode,
+                    conversationId: staleConversationID
+                )
+            }
+            guard isActiveAccount, submittedTurn?.runID == runID else { return false }
+            submittedTurn = SubmittedTurn(
+                runID: runID, question: trimmed, previousAnswerID: nil,
+                previousMessageIDs: [], previousCommitID: nil
+            )
+            await attachThread(id: UUID().uuidString, createIfNew: true, preservingSubmission: true)
+            guard isActiveAccount, submittedTurn?.runID == runID, let freshSession = session else { return false }
+            if actionError != nil || !isDurableAskCompatibleForSubmission {
+                submissionAdmissionFailed = true
+                return false
+            }
+            do {
+                _ = try await freshSession.sendAsk(question: trimmed, runId: runID)
+                return isActiveAccount && submittedTurn?.runID == runID
+            } catch {
+                guard isActiveAccount, submittedTurn?.runID == runID else { return false }
+                let current = await freshSession.currentSnapshot()
+                guard isActiveAccount, session === freshSession, submittedTurn?.runID == runID else { return false }
+                applySnapshot(current)
+                submissionAdmissionFailed = !current.hasPendingRunIntent
+                actionError = Self.displayMessage(for: error)
+                return false
+            }
+        } catch let DurableError.preconditionMismatch(failure) {
+            guard isActiveAccount, submittedTurn?.runID == runID else { return false }
+            submissionAdmissionFailed = true
+            actionError = failure.message.isEmpty ? "这套搭配已有新修改，已刷新最新方案，请确认后再试。" : failure.message
+            return false
+        } catch {
+            guard isActiveAccount, submittedTurn?.runID == runID else { return false }
+            let current = await currentSession.currentSnapshot()
+            guard isActiveAccount, session === currentSession, submittedTurn?.runID == runID else { return false }
+            applySnapshot(current)
+            submissionAdmissionFailed = !current.hasPendingRunIntent
+            actionError = Self.displayMessage(for: error)
+            return false
+        }
+    }
+
+    func cancelRun(_ runID: String) async {
+        guard isActiveAccount, let currentSession = session, !cancellingRunIDs.contains(runID) else { return }
+        cancellingRunIDs.insert(runID)
+        actionError = nil
+        do {
+            _ = try await currentSession.cancelRun(runId: runID)
+            // Keep consuming the stream until the authoritative terminal event arrives.
+        } catch {
+            guard isActiveAccount else { return }
+            cancellingRunIDs.remove(runID)
+            actionError = Self.displayMessage(for: error)
+        }
+    }
+
+    func observeImport(taskID: String) async {
+        guard isActiveAccount, case let .available(caps) = availability, caps.supportsObserveImport else { return }
+        if session == nil {
+            await attachThread(id: UUID().uuidString, createIfNew: true)
+        }
+        guard isActiveAccount, let currentSession = session else { return }
+        do {
+            _ = try await currentSession.observeResource(kind: .import, resourceId: taskID)
+        } catch {
+            guard isActiveAccount else { return }
+            actionError = Self.displayMessage(for: error)
+        }
+    }
+
+    func observeTryOn(assetID: String) async {
+        guard isActiveAccount, case let .available(caps) = availability, caps.supportsObserveTryOn else { return }
+        if session == nil {
+            await attachThread(id: UUID().uuidString, createIfNew: true)
+        }
+        guard isActiveAccount, let currentSession = session else { return }
+        do {
+            _ = try await currentSession.observeResource(kind: .tryon, resourceId: assetID)
+        } catch {
+            guard isActiveAccount else { return }
+            actionError = Self.displayMessage(for: error)
+        }
+    }
+
+    func inspectInterrupt(id interruptID: String) async -> InterruptInfo? {
+        guard isActiveAccount, let currentSession = session else { return nil }
+        return try? await currentSession.inspectInterrupt(interruptId: interruptID)
+    }
+
+    @discardableResult
+    func submitInterruptResolutions(
+        forRunID runID: String,
+        resolutions: [InterruptResolutionInput]
+    ) async -> Bool {
+        guard isActiveAccount, let currentSession = session else { return false }
+        actionError = nil
+        do {
+            _ = try await currentSession.resumeInterrupts(forRunId: runID, resolutions: resolutions)
+            return isActiveAccount
+        } catch {
+            guard isActiveAccount else { return false }
+            actionError = Self.displayMessage(for: error)
+            return false
+        }
+    }
+
+    func retryPendingSubmission() async {
+        guard isActiveAccount, !isSending, !isRetryingPending,
+              let currentSession = session else { return }
+        isRetryingPending = true
+        defer { isRetryingPending = false }
+        actionError = nil
+        do {
+            let accepted = try await currentSession.retryPendingRunIntent()
+            guard isActiveAccount, session === currentSession else { return }
+            if accepted?.runId == submittedTurn?.runID { submissionAdmissionFailed = false }
+        } catch {
+            guard isActiveAccount else { return }
+            actionError = Self.displayMessage(for: error)
+        }
+    }
+
+    // MARK: - Snapshot Application & Frontend Tool Validation
+
+    private func applySnapshot(_ next: DurableSessionSnapshot) {
+        guard isActiveAccount else { return }
+        snapshot = next
+        if case let .upgradeRequired(digest) = next.connectionState {
+            availability = .upgradeRequired(serverDigest: digest)
+        }
+        for run in next.projection.runs.values where run.isTerminal {
+            cancellingRunIDs.remove(run.runId)
+        }
+
+        // If the server definitively reported this Durable Thread missing/expired (404 / 410→404),
+        // prune any stale conversation binding so future reopens don't repeat 404s.
+        if next.isThreadUnavailable {
+            let staleConversationID = activeConversationID
+                ?? next.projection.domainCommit?.askConversationRevision?.aggregateId
+            if let staleConversationID {
+                Task { [weak self] in
+                    guard let self, self.isActiveAccount else { return }
+                    try? await self.storage.removeConversationBinding(
+                        serverURL: self.serverURL.absoluteString,
+                        accountId: self.accountID,
+                        productCode: DurableProtocol.productCode,
+                        conversationId: staleConversationID
+                    )
+                }
+            }
+        }
+
+        // Track and resolve confirmed canonical Ask answers from the server API (never inventing text).
+        let conversationID = next.projection.domainCommit?.askConversationRevision?.aggregateId
+        if let conversationID, !conversationID.isEmpty {
+            activeConversationID = conversationID
+        }
+        if next.projection.domainCommit?.status == .confirmed {
+            let answerID = next.projection.answerId
+            // This helper distinguishes a locally submitted Run (writer-off
+            // servers hydrate immediately) from a reopened Thread (wait for
+            // every known Run to become terminal before hydrating saved answers).
+            let canonicalStreamFinished = canonicalAnswerDeliveryIsTerminal(in: next.projection)
+            if canonicalStreamFinished && (conversationID != nil || answerID != nil) {
+                // On the new contract, wait until the authoritative text stream
+                // reaches its terminal event before hydrating structured Ask data.
+                // The legacy path still resolves immediately after domain commit.
+                resolveConfirmedAnswerIfNeeded(conversationID: conversationID, answerID: answerID)
+            }
+        }
+
+        // If projection introduces verified item_ids not yet loaded in WardrobeStore,
+        // trigger an authenticated wardrobe reload so `garments(ids:snapshots:)` has fresh signed URLs.
+        let missing = next.projection.recommendedItemIds.filter {
+            wardrobe.item($0) == nil && !requestedWardrobeRefreshForIDs.contains($0)
+        }
+        if !missing.isEmpty {
+            requestedWardrobeRefreshForIDs.formUnion(missing)
+            Task { [weak self] in
+                guard let self, self.isActiveAccount else { return }
+                await self.wardrobe.load()
+            }
+        }
+    }
+
+    private var supportsCanonicalAnswerStream: Bool {
+        capabilities?.supportsCanonicalAnswerStream == true
+    }
+
+    private var supportsCanonicalAnswerReader: Bool {
+        capabilities?.supportsCanonicalAnswerReader == true
+    }
+
+    private func canonicalAnswerDeliveryIsTerminal(in projection: ThreadProjectionState) -> Bool {
+        if let submittedTurn {
+            guard let run = projection.runs[submittedTurn.runID] else { return false }
+            // Reader-only servers still use the legacy writer for new local Runs:
+            // hydrate on commit instead of waiting for its generic acknowledgement.
+            if !supportsCanonicalAnswerStream { return true }
+            // A user cancellation or failed canonical delivery must not silently
+            // bypass the visible prefix by fetching the full saved answer.
+            if run.status == "completed" {
+                answerResolutionError = nil
+                return true
+            }
+            if run.status == "cancelled" || run.status == "failed" {
+                answerResolutionError = "回答已保存，但正文交付未完成。"
+            }
+            return false
+        }
+        // Reopened Threads may contain historical reference-backed messages.
+        // Only a server advertising the reader contract requires terminal catch-up.
+        return !supportsCanonicalAnswerReader || projection.runs.values.allSatisfy(\.isTerminal)
+    }
+
+    func retryResolveConfirmedAnswer() {
+        guard isActiveAccount, domainCommit?.status == .confirmed else { return }
+        lastResolvedAnswerKey = nil
+        resolveConfirmedAnswerIfNeeded(
+            conversationID: confirmedConversationID,
+            answerID: confirmedAnswerID
+        )
+    }
+
+    private func resolveConfirmedAnswerIfNeeded(conversationID: String?, answerID: String?) {
+        let key = "\(conversationID ?? "")|\(answerID ?? "")"
+        guard !key.isEmpty, key != "|", lastResolvedAnswerKey != key else { return }
+        lastResolvedAnswerKey = key
+        answerResolutionTask?.cancel()
+        isResolvingAnswer = true
+        answerResolutionError = nil
+
+        let expectedThreadID = activeThreadID
+        answerResolutionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeThreadID == expectedThreadID, self.lastResolvedAnswerKey == key {
+                    self.isResolvingAnswer = false
+                }
+            }
+            do {
+                if let conversationID, !conversationID.isEmpty {
+                    let response = try await self.api.send(Endpoints.askConversation(conversationID))
+                    guard !Task.isCancelled, self.isActiveAccount, self.activeThreadID == expectedThreadID,
+                          self.lastResolvedAnswerKey == key else { return }
+                    let messages = response.messages ?? []
+                    let assistantMatch: Wire.AskConversationMessage? = if let answerID {
+                        messages.last(where: { $0.role == "assistant" && $0.askSessionId == answerID })
+                    } else {
+                        messages.last(where: { $0.role == "assistant" })
+                    }
+                    if let assistantMatch, !assistantMatch.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let matchedIndex = messages.lastIndex(where: { $0.id == assistantMatch.id })
+                        let pairedQuestion: String? = matchedIndex.flatMap { idx in
+                            messages[..<idx].last(where: { $0.role == "user" })?.content
+                        }
+                        self.resolvedAnswer = ResolvedDurableAnswer(
+                            conversationID: response.conversationId,
+                            answerID: assistantMatch.askSessionId ?? answerID,
+                            question: pairedQuestion,
+                            text: assistantMatch.content,
+                            itemRefs: assistantMatch.itemRefs ?? [],
+                            styling: assistantMatch.styling,
+                            weatherContexts: assistantMatch.weatherContexts ?? [],
+                            tripIntent: assistantMatch.tripIntent
+                        )
+                        self.answerResolutionError = nil
+                        await self.onConfirmedConversation?(response.conversationId, assistantMatch.askSessionId ?? answerID, response)
+                        return
+                    }
+                }
+
+                if let answerID, !answerID.isEmpty {
+                    let history = try await self.api.send(Endpoints.askHistory(limit: 20))
+                    guard !Task.isCancelled, self.isActiveAccount, self.activeThreadID == expectedThreadID,
+                          self.lastResolvedAnswerKey == key else { return }
+                    if let item = history.first(where: { $0.askSessionId == answerID }),
+                       let text = item.answer, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.resolvedAnswer = ResolvedDurableAnswer(
+                            conversationID: item.conversationId ?? conversationID,
+                            answerID: item.askSessionId,
+                            question: item.question,
+                            text: text,
+                            itemRefs: item.itemRefs ?? [],
+                            styling: item.styling,
+                            weatherContexts: item.weatherContexts ?? [],
+                            tripIntent: item.tripIntent
+                        )
+                        self.answerResolutionError = nil
+                        if let resolvedConvID = item.conversationId ?? conversationID {
+                            await self.onConfirmedConversation?(resolvedConvID, item.askSessionId, nil)
+                        }
+                        return
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, self.isActiveAccount, self.activeThreadID == expectedThreadID,
+                          self.lastResolvedAnswerKey == key else { return }
+                self.answerResolutionError = "回答已保存，但暂时未能读取完整正文。"
+                return
+            }
+            guard !Task.isCancelled, self.isActiveAccount, self.activeThreadID == expectedThreadID,
+                  self.lastResolvedAnswerKey == key else { return }
+            self.answerResolutionError = "回答已保存，但暂时未能读取完整正文。"
+        }
+    }
+
+    /// Validates `ui.focus_garment_slot` arguments, ownership against the user's wardrobe/projection,
+    /// and current view visibility before highlighting the garment slot.
+    private func handleFocusGarmentTool(itemID: String) -> FrontendToolExecutionOutcome {
+        guard isActiveAccount else { return .declined }
+        guard UUID(uuidString: itemID) != nil else {
+            return .failed("Invalid garment item_id format")
+        }
+        let knownIDs = Set(recommendedItemIDs).union(visibleStylingItemIDs())
+        let belongsToOwner = wardrobe.item(itemID) != nil || knownIDs.contains(itemID)
+        guard belongsToOwner, isViewVisible else {
+            return .declined
+        }
+        focusedGarmentID = itemID
+        focusRequestNonce = UUID()
+        focusClearTask?.cancel()
+        focusClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            if self?.focusedGarmentID == itemID {
+                self?.focusedGarmentID = nil
+            }
+        }
+        return .acknowledged
+    }
+
+    static func displayMessage(for error: any Error) -> String {
+        switch error {
+        case let DurableError.preconditionMismatch(f):
+            f.message.isEmpty ? "搭配已有更新，请先确认最新方案。" : f.message
+        case let DurableError.serviceUnavailable(code, _):
+            switch code {
+            case "ledger_unavailable", "snapshot_unavailable", "archive_unavailable":
+                "记录校验暂不可用，已保留当前内容，请稍后再试。"
+            default:
+                "服务暂时不可用，请稍后再试。"
+            }
+        case DurableError.schemaDigestMismatch:
+            "服务端协议已更新，请升级衣然客户端后再继续。"
+        case DurableError.rateLimited:
+            "操作太频繁了，稍等一下。"
+        case DurableError.network:
+            "连不上服务，稍后再试。"
+        case DurableError.unauthorized:
+            "登录已过期。"
+        default:
+            userMessage(for: error)
+        }
+    }
+}
+
+/// Allowlisted native executor for `ui.focus_garment_slot`.
+private struct FocusGarmentSlotExecutor: FrontendToolExecutor {
+    let toolName = "ui.focus_garment_slot"
+    let onFocus: @Sendable (String) async -> FrontendToolExecutionOutcome
+
+    func execute(argumentsJSON: String, callId: String, runId: String) async -> FrontendToolExecutionOutcome {
+        guard let json = try? JSONValue.parse(argumentsJSON),
+              case let .object(dict) = json,
+              dict.count == 1,
+              let itemID = dict["item_id"]?.stringValue,
+              UUID(uuidString: itemID) != nil else {
+            return .failed("Invalid arguments for ui.focus_garment_slot")
+        }
+        return await onFocus(itemID)
+    }
+}

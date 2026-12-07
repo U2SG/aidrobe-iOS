@@ -36,6 +36,7 @@ final class AppModel {
     }
 
     private(set) var sessionNotice: String?
+    private(set) var accountDataGeneration: UUID = AccountLocalData.generation
     private(set) var stylingChange = UUID()
     private(set) var askNavigationChange = UUID()
     private(set) var todayChange = UUID()
@@ -52,11 +53,46 @@ final class AppModel {
     var inspirationToDiscuss: Wire.InspirationResponse?
     var conversationToDiscuss: String?
 
-    var conversationBookmark: ConversationBookmark? {
-        guard let accountID = ConversationBookmark.accountID(
+    private final class WeakDurableController {
+        weak var value: DurableAskController?
+        init(_ value: DurableAskController) { self.value = value }
+    }
+
+    private var registeredDurableControllers: [ObjectIdentifier: WeakDurableController] = [:]
+    private var accountTeardown: (id: UUID, task: Task<Void, Never>)?
+    private let clearLocalAccountDataHandler: @MainActor () async -> Void
+
+    func registerDurableAskController(_ controller: DurableAskController) {
+        pruneDurableControllers()
+        registeredDurableControllers[ObjectIdentifier(controller)] = WeakDurableController(controller)
+    }
+
+    func unregisterDurableAskController(_ controller: DurableAskController) {
+        registeredDurableControllers.removeValue(forKey: ObjectIdentifier(controller))
+        pruneDurableControllers()
+    }
+
+    private func pruneDurableControllers() {
+        registeredDurableControllers = registeredDurableControllers.filter { $0.value.value != nil }
+    }
+
+    private func invalidateRegisteredDurableControllers() async {
+        let active = registeredDurableControllers.values.compactMap(\.value)
+        registeredDurableControllers.removeAll()
+        for controller in active {
+            await controller.invalidateForAccountChange()
+        }
+    }
+
+    var durableAccountID: String? {
+        ConversationBookmark.accountID(
             accessToken: tokens.tokens?.accessToken,
             developmentUserID: environment.allowsDevLogin ? environment.devUserID : nil
-        ) else { return nil }
+        )
+    }
+
+    var conversationBookmark: ConversationBookmark? {
+        guard let accountID = durableAccountID else { return nil }
         return ConversationBookmark(accountID: accountID, server: environment.apiBaseURL)
     }
 
@@ -127,18 +163,23 @@ final class AppModel {
 
     private static let onboardingKey = "aidrobe.onboarding.completed"
 
-    init(environment: AppEnvironment = .current) {
-        let tokens = TokenStore(store: KeychainStore())
+    init(
+        environment: AppEnvironment = .current,
+        tokens: TokenStore = TokenStore(store: KeychainStore()),
+        transport: any HTTPTransport = URLSessionTransport(),
+        clearLocalAccountData: @escaping @MainActor () async -> Void = { AccountLocalData.clear() }
+    ) {
         self.environment = environment
         self.tokens = tokens
+        self.clearLocalAccountDataHandler = clearLocalAccountData
         self.onboardingCompleted = UserDefaults.standard.bool(forKey: Self.onboardingKey)
 
         let relay = SessionRelay()
-        self.api = APIClient(environment: environment, tokens: tokens) { event in
+        self.api = APIClient(environment: environment, tokens: tokens, transport: transport) { event in
             let generation = tokens.generation
             Task { @MainActor in
                 guard tokens.generation == generation, tokens.tokens == nil else { return }
-                relay.model?.handle(event)
+                await relay.model?.handle(event)
             }
         }
         self.wardrobe = WardrobeStore(api: api)
@@ -157,26 +198,66 @@ final class AppModel {
         return model
     }
 
-    func signOut() {
-        albumScanModel?.cancel()
-        albumScanModel = nil
-        tokens.clear()
-        wardrobe.reset()
-        AccountLocalData.clear()
-        pendingWear = .init()
-        outfitToDiscuss = nil
-        inspirationToDiscuss = nil
-        conversationToDiscuss = nil
-        selectedTab = .today
-        onboardingCompleted = false
+    /// Invalidates active Durable Ask sessions BEFORE clearing tokens and deleting local storage.
+    /// Safe to invoke from manual sign-out, account deletion, or token expiry/deactivation.
+    func signOut() async {
+        await runSerializedTeardown {
+            self.albumScanModel?.cancel()
+            self.albumScanModel = nil
+            await self.invalidateRegisteredDurableControllers()
+            self.tokens.clear()
+            self.wardrobe.reset()
+            await self.clearLocalAccountDataHandler()
+            self.accountDataGeneration = AccountLocalData.generation
+            self.pendingWear = .init()
+            self.outfitToDiscuss = nil
+            self.inspirationToDiscuss = nil
+            self.conversationToDiscuss = nil
+            self.selectedTab = .today
+            self.onboardingCompleted = false
+        }
     }
 
-    fileprivate func handle(_ event: SessionEvent) {
+    /// Invalidates active Durable Ask sessions BEFORE deleting local Durable/account caches,
+    /// publishes the updated `accountDataGeneration` so persistent tabs (like Ask) recreate
+    /// clean controllers/models, and reloads the wardrobe.
+    func clearAccountData() async {
+        await runSerializedTeardown {
+            self.albumScanModel?.cancel()
+            self.albumScanModel = nil
+            await self.invalidateRegisteredDurableControllers()
+            self.wardrobe.reset()
+            await self.clearLocalAccountDataHandler()
+            self.accountDataGeneration = AccountLocalData.generation
+            self.pendingWear = .init()
+            self.outfitToDiscuss = nil
+            self.inspirationToDiscuss = nil
+            self.conversationToDiscuss = nil
+            await self.wardrobe.load()
+        }
+    }
+
+    private func runSerializedTeardown(_ work: @escaping @MainActor () async -> Void) async {
+        while let existing = accountTeardown {
+            await existing.task.value
+        }
+        let token = UUID()
+        let task = Task { @MainActor in
+            await work()
+        }
+        accountTeardown = (token, task)
+        await task.value
+        if accountTeardown?.id == token {
+            accountTeardown = nil
+        }
+    }
+
+    func handle(_ event: SessionEvent) async {
         sessionNotice = switch event {
         case .expired: "登录已过期，请重新登录"
         case .deactivated: "账号已注销"
         }
-        signOut()
+        await signOut()
     }
 }
 
