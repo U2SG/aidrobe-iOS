@@ -1,3 +1,4 @@
+import Foundation
 import AidrobeKit
 import XCTest
 @testable import Aidrobe
@@ -28,14 +29,14 @@ private actor AppDurableStreamStub: HTTPStreamingTransport {
     private var finished = false
     private var requestsLog: [URLRequest] = []
     private var terminatedCount = 0
-    private var onTerminated: (@Sendable () async -> Void)?
+    private var onTerminated: (@Sendable () -> Void)?
     private let generation: String
     private var failNextStatus: Int?
 
     init(
         generation: String,
         failFirstStatus: Int? = nil,
-        onTerminated: (@Sendable () async -> Void)? = nil
+        onTerminated: (@Sendable () -> Void)? = nil
     ) {
         self.generation = generation
         self.failNextStatus = failFirstStatus
@@ -73,8 +74,13 @@ private actor AppDurableStreamStub: HTTPStreamingTransport {
         let response = HTTPURLResponse(
             url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers
         )!
+        let onTerminated = self.onTerminated
         let s = AsyncThrowingStream<Data, any Error> { cont in
             cont.onTermination = { [weak self] _ in
+                // Record the actual stream termination synchronously. Actor
+                // bookkeeping below is intentionally asynchronous and must
+                // not make the lifecycle-order assertion flaky.
+                onTerminated?()
                 Task { await self?.detach(streamID: streamID) }
             }
             Task { await self.attach(streamID: streamID, cont) }
@@ -95,9 +101,6 @@ private actor AppDurableStreamStub: HTTPStreamingTransport {
         activeStreamID = nil
         continuation = nil
         terminatedCount += 1
-        if let onTerminated {
-            await onTerminated()
-        }
     }
 
     func push(seq: Int64, threadId: String, runId: String, eventJSON: String) {
@@ -117,10 +120,21 @@ private actor AppDurableStreamStub: HTTPStreamingTransport {
     }
 }
 
-private actor OrderedLifecycleRecorder {
+private final class OrderedLifecycleRecorder: @unchecked Sendable {
+    private let lock = NSLock()
     private var entries: [String] = []
-    func record(_ event: String) { entries.append(event) }
-    var events: [String] { entries }
+
+    func record(_ event: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(event)
+    }
+
+    var events: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
 }
 
 private actor RecordingDurableThreadStorage: DurableThreadStorage {
@@ -935,7 +949,7 @@ final class DurableAskIntegrationTests: XCTestCase {
 
         let timeline = OrderedLifecycleRecorder()
         let storage = RecordingDurableThreadStorage { seq in
-            await timeline.record("save:\(seq)")
+            timeline.record("save:\(seq)")
         }
         let http = AppDurableHTTPStub { req in
             switch req.url?.path {
@@ -955,7 +969,7 @@ final class DurableAskIntegrationTests: XCTestCase {
             }
         }
         let stream = AppDurableStreamStub(generation: Self.generation) {
-            await timeline.record("stream_terminated")
+            timeline.record("stream_terminated")
         }
         let tokens = TokenStore(store: InMemorySecureStore())
         let app = AppModel(
@@ -963,10 +977,10 @@ final class DurableAskIntegrationTests: XCTestCase {
             tokens: tokens,
             transport: http,
             clearLocalAccountData: {
-                await timeline.record("clear_local_data_start")
+                timeline.record("clear_local_data_start")
                 try? await storage.clearAll()
                 AccountLocalData.clear()
-                await timeline.record("clear_local_data_end")
+                timeline.record("clear_local_data_end")
             }
         )
 
@@ -1021,7 +1035,7 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertTrue(cancelRequests.isEmpty)
 
         // 2. Verify ordering: controller invalidation completed before clearLocalAccountData ran.
-        let events = await timeline.events
+        let events = timeline.events
         let clearStartIdx = try XCTUnwrap(events.firstIndex(of: "clear_local_data_start"))
         if let termIdx = events.firstIndex(of: "stream_terminated") {
             XCTAssertLessThan(termIdx, clearStartIdx, "Stream must terminate before storage clear: \(events)")
@@ -1112,7 +1126,7 @@ final class DurableAskIntegrationTests: XCTestCase {
         }
         let stream = AppDurableStreamStub(generation: Self.generation) {
             let stillHasTokens = tokens.tokens != nil
-            await timeline.record("stream_terminated:tokens=\(stillHasTokens)")
+            timeline.record("stream_terminated:tokens=\(stillHasTokens)")
         }
 
         let app = AppModel(
@@ -1121,7 +1135,7 @@ final class DurableAskIntegrationTests: XCTestCase {
             transport: http,
             clearLocalAccountData: {
                 let tokensAlreadyCleared = tokens.tokens == nil
-                await timeline.record("clear_local_data:tokensCleared=\(tokensAlreadyCleared)")
+                timeline.record("clear_local_data:tokensCleared=\(tokensAlreadyCleared)")
                 try? await storage.clearAll()
                 AccountLocalData.clear()
             }
@@ -1164,7 +1178,7 @@ final class DurableAskIntegrationTests: XCTestCase {
         let recordAfterSignOut = try await storage.load(scope: scope)
         XCTAssertNil(recordAfterSignOut)
 
-        let events = await timeline.events
+        let events = timeline.events
         let clearIdx = try XCTUnwrap(events.firstIndex(where: { $0.hasPrefix("clear_local_data:") }))
         XCTAssertEqual(events[clearIdx], "clear_local_data:tokensCleared=true")
         if let termIdx = events.firstIndex(where: { $0.hasPrefix("stream_terminated:") }) {

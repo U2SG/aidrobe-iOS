@@ -649,8 +649,10 @@ final class DurableAskController {
         }
         if next.projection.domainCommit?.status == .confirmed {
             let answerID = next.projection.answerId
-            let canonicalStreamFinished = !supportsCanonicalAnswerStream
-                || canonicalAnswerDeliveryIsTerminal(in: next.projection)
+            // This helper distinguishes a locally submitted Run (writer-off
+            // servers hydrate immediately) from a reopened Thread (wait for
+            // every known Run to become terminal before hydrating saved answers).
+            let canonicalStreamFinished = canonicalAnswerDeliveryIsTerminal(in: next.projection)
             if canonicalStreamFinished && (conversationID != nil || answerID != nil) {
                 // On the new contract, wait until the authoritative text stream
                 // reaches its terminal event before hydrating structured Ask data.
