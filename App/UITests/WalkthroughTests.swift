@@ -981,6 +981,121 @@ final class RealDataSimulatorUITests: XCTestCase {
         try shot("K02-canonical-answer-weather-and-garment")
     }
 
+    /// Opt-in real-provider acceptance for the canonical-answer live path.
+    /// Unlike testK (history restore), this sends one new Ask through iOS and
+    /// verifies the same timeline question identity after post-terminal
+    /// hydration supplies native weather and garment components. The live
+    /// phase is captured if observable; the reducer integration test verifies
+    /// ordering deterministically without requiring an artificial UI dwell.
+    func testLDurableCanonicalLiveStreamAndStructuredHydration() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DURABLE_CANONICAL_LIVE_UI"] == "1")
+        continueAfterFailure = false
+
+        let expectedUser = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_USER_ID"])
+        let question = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_QUESTION"])
+        let itemID = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_ITEM_ID"])
+        let itemName = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_ITEM_NAME"])
+
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        XCTAssertEqual(installed["AIDROBE_API_BASE_URL"] as? String, "http://127.0.0.1:18081")
+        XCTAssertEqual((installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased(), expectedUser.lowercased())
+
+        try launch()
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 12))
+        Thread.sleep(forTimeInterval: 2.0) // Capabilities discovery must complete before choosing the Durable path.
+        let freshConversation = app.buttons["新对话"].firstMatch
+        if freshConversation.exists && freshConversation.isEnabled {
+            freshConversation.tap()
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        input.tap()
+        input.typeText(question)
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let questionRow = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", question
+        )).firstMatch
+        XCTAssertTrue(questionRow.waitForExistence(timeout: 15))
+        let stableQuestionID = questionRow.identifier
+        let shouldRelaunch = env["AIDROBE_DURABLE_CANONICAL_RELAUNCH_UI"] == "1"
+        print("DURABLE_ACCEPTANCE_RUN_ROW_ID=\(stableQuestionID)")
+        if shouldRelaunch {
+            let commit = app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch
+            XCTAssertFalse(commit.exists, "Must terminate before the first domain commit is displayed")
+            print("DURABLE_ACCEPTANCE_TERMINATING_BEFORE_COMMIT")
+            app.terminate()
+            try launch()
+            tab("问问")
+            XCTAssertTrue(app.staticTexts.matching(identifier: stableQuestionID).firstMatch.waitForExistence(timeout: 25),
+                          "Relaunch must recover the original first-Ask Run row, even without a saved conversation")
+            try shot("L01R-recovered-original-question")
+        } else {
+            try shot("L01-canonical-live-question-submitted")
+        }
+
+        let liveMessage = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.liveMessage.")
+        ).firstMatch
+        let finalAnswer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        let weather = app.descendants(matching: .any)["ask.component.weather"].firstMatch
+        let garment = app.buttons["ask.durable.garment.\(itemID.lowercased())"].firstMatch
+        let confirmed = app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch
+
+        // The canonical live message is rendered from Thread events. It must
+        // precede the conversation GET that hydrates structured Ask data.
+        let liveDeadline = Date().addingTimeInterval(90)
+        var sawLiveBeforeHydration = false
+        while Date() < liveDeadline {
+            if liveMessage.exists && !finalAnswer.exists && !weather.exists {
+                sawLiveBeforeHydration = true
+                try shot("L02-live-message-before-structured-hydration")
+                break
+            }
+            if finalAnswer.exists && weather.exists && garment.exists { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        // An actual provider may deliver RUN_FINISHED immediately after the
+        // last delta. Do not force a product delay to satisfy UI polling.
+        if !sawLiveBeforeHydration {
+            print("Live interval coalesced by UI polling; deterministic integration test covers stream-before-hydration.")
+        }
+
+        let settleDeadline = Date().addingTimeInterval(90)
+        var settled = false
+        while Date() < settleDeadline {
+            if confirmed.exists && finalAnswer.exists && weather.exists && garment.exists {
+                settled = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertTrue(settled, "The completed Run must hydrate its canonical answer and structured components")
+        XCTAssertTrue(app.staticTexts.matching(identifier: stableQuestionID).firstMatch.exists)
+        XCTAssertEqual(app.staticTexts.matching(identifier: stableQuestionID).count, 1)
+        XCTAssertFalse(liveMessage.exists, "The final answer must not duplicate live prose")
+        XCTAssertNotEqual(finalAnswer.label.trimmingCharacters(in: .whitespacesAndNewlines), "已保存这条回答。")
+        XCTAssertTrue(weather.label.contains("深圳"))
+        XCTAssertTrue(weather.label.contains("小雨"))
+        XCTAssertTrue(weather.label.contains("28°"))
+        XCTAssertTrue(weather.label.contains("80%"))
+        XCTAssertTrue(garment.label.contains(itemName))
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.garment.")).count,
+            1,
+            "The canonical reference and the live projection must resolve to one native garment card"
+        )
+        try shot("L03-canonical-answer-weather-and-garment")
+    }
+
     /// Opt-in acceptance against the isolated provider-enabled stack. Fixtures
     /// are synthetic garments created via the real public import API.
     func testHDurableLiveGarmentFocusAndReceipt() throws {

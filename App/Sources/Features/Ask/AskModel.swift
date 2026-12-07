@@ -503,7 +503,8 @@ final class AskModel {
     /// flashing a full-screen restoration spinner or wiping already-visible entries on transient failure.
     @discardableResult
     func syncConfirmedConversation(
-        _ id: String, answerID: String? = nil, prefetched: Wire.AskConversationResponse? = nil
+        _ id: String, answerID: String? = nil, prefetched: Wire.AskConversationResponse? = nil,
+        preferredEntryID: UUID? = nil
     ) async -> Bool {
         guard accountGeneration == AccountLocalData.generation else { return false }
         if conversationID == id, hasAnswered(sessionID: answerID) {
@@ -529,7 +530,9 @@ final class AskModel {
                 result,
                 previousConversationID: previousConversationID,
                 packingRevision: packingRevision,
-                purchasesVersion: purchasesVersion
+                purchasesVersion: purchasesVersion,
+                preferredAnswerID: answerID,
+                preferredEntryID: preferredEntryID
             )
             return true
         } catch {
@@ -657,8 +660,15 @@ final class AskModel {
         _ result: Wire.AskConversationResponse,
         previousConversationID: String?,
         packingRevision: UUID,
-        purchasesVersion: UUID
+        purchasesVersion: UUID,
+        preferredAnswerID: String? = nil,
+        preferredEntryID: UUID? = nil
     ) {
+        // Retain identity for already-rendered turns on every hydration.
+        let previousIDs: [String: UUID] = previousConversationID == result.conversationId
+            ? entries.reduce(into: [:]) { ids, entry in
+                if case let .answered(sessionID?, _, _) = entry.state { ids[sessionID] = entry.id }
+            } : [:]
         var restored: [Entry] = []
         var question: String?
         for message in result.messages ?? [] {
@@ -666,7 +676,10 @@ final class AskModel {
             else if message.role == "assistant" {
                 let ids = message.itemRefs ?? message.styling?.outfit.items.map(\.itemId) ?? []
                 restored.append(Entry(
-                    id: UUID(uuidString: message.id) ?? UUID(),
+                    id: (message.askSessionId != nil && message.askSessionId == preferredAnswerID
+                         ? preferredEntryID : nil)
+                        ?? message.askSessionId.flatMap { previousIDs[$0] }
+                        ?? UUID(uuidString: message.id) ?? UUID(),
                     createdAt: message.createdAt,
                     question: question ?? "调整后的搭配",
                     state: .answered(

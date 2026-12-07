@@ -166,7 +166,8 @@ struct AskView<Tools: View>: View {
                 }
             }
             .onChange(of: model?.conversationID) { _, newID in
-                guard let durable, durable.isDurableAskActive, let newID else { return }
+                guard let durable, durable.isDurableAskActive, let newID,
+                      !(durable.hasUnsettledSubmission && durable.activeThreadID == nil) else { return }
                 Task { await durable.attachConversation(id: newID) }
             }
             .onChange(of: durable?.activeInterruptedRun?.runId) { _, runID in
@@ -219,8 +220,12 @@ struct AskView<Tools: View>: View {
                 controller.visibleStylingItemIDs = { [weak created] in
                     Set(created?.styling?.outfit.items.map(\.itemId) ?? [])
                 }
-                controller.onConfirmedConversation = { [weak created] conversationID, answerID, response in
-                    _ = await created?.syncConfirmedConversation(conversationID, answerID: answerID, prefetched: response)
+                controller.onConfirmedConversation = { [weak created, weak controller] conversationID, answerID, response in
+                    let preferred = controller?.submittedTurnAwaitingProjection == false
+                        ? controller?.submittedTurn?.entryID : nil
+                    _ = await created?.syncConfirmedConversation(
+                        conversationID, answerID: answerID, prefetched: response, preferredEntryID: preferred
+                    )
                 }
                 app.registerDurableAskController(controller)
                 durable = controller
@@ -250,6 +255,12 @@ struct AskView<Tools: View>: View {
             model?.beginDesign(from: outfit)
             app.outfitToDiscuss = nil
         }
+        if let durable,
+           model?.baseOutfit == nil, model?.usesInspiration != true,
+           await durable.restoreActiveSubmission() {
+            await model?.load()
+            return
+        }
         await model?.load()
         if let durable, durable.isDurableAskActive, let id = model?.conversationID {
             await durable.attachConversation(id: id)
@@ -266,10 +277,20 @@ struct AskView<Tools: View>: View {
             currentOutfitID: model.styling?.outfit.outfitId,
             currentOutfitItemIDs: Set(model.styling?.outfit.items.map(\.itemId) ?? [])
         )
+        let provisional = durable?.provisionalEntry(
+            canonicalEntryID: presentation.answerEntryID, garments: presentation.pendingGarments
+        )
         let destination = presentation.destination(for: durable?.focusedGarmentID)
         let questionCrossingY = topInset + 24
         let focusRequest = durable.flatMap { controller in
-            destination.map { AskFocusScrollRequest(nonce: controller.focusRequestNonce, target: $0.scrollTarget) }
+            destination.map {
+                let target = if $0 == .pending, let provisional {
+                    AskScrollTarget.answerGarments(provisional.id)
+                } else {
+                    $0.scrollTarget
+                }
+                return AskFocusScrollRequest(nonce: controller.focusRequestNonce, target: target)
+            }
         }
         let streamScrollKey = AskStreamScrollKey(
             runID: durable?.submittedTurn?.runID,
@@ -307,13 +328,22 @@ struct AskView<Tools: View>: View {
                         currentDesign(model, focusedGarmentID: destination == .currentOutfit ? durable?.focusedGarmentID : nil)
                             .id(AskScrollTarget.currentOutfit)
                     }
-                    ForEach(timeline(for: model)) { item in
+                    ForEach(timeline(for: model, provisional: provisional)) { item in
                         switch item {
                         case let .turn(entry):
                             AskEntryView(
-                                entry: entry, model: model, garments: presentation.garments(for: entry),
-                                isDurableAnswer: presentation.answerEntryID == entry.id,
-                                focusedGarmentID: destination == .answer(entry.id) ? durable?.focusedGarmentID : nil,
+                                entry: entry, model: model,
+                                garments: provisional?.id == entry.id
+                                    ? (durable?.submittedTurnAwaitingProjection == true ? [] : presentation.pendingGarments)
+                                    : presentation.garments(for: entry),
+                                isDurableAnswer: presentation.answerEntryID == entry.id || provisional?.id == entry.id,
+                                focusedGarmentID: destination == .answer(entry.id)
+                                    || (provisional?.id == entry.id && destination == .pending) ? durable?.focusedGarmentID : nil,
+                                isProvisional: provisional?.id == entry.id,
+                                isResolving: provisional?.id == entry.id && durable?.isResolvingAnswer == true,
+                                resolutionError: provisional?.id == entry.id && durable?.submittedTurnAwaitingProjection == false
+                                    ? durable?.answerResolutionError : nil,
+                                onRetryResolution: { durable?.retryResolveConfirmedAnswer() },
                                 onTrip: { days in
                                     isTyping = false
                                     let source: PackingDesignSource?
@@ -348,7 +378,9 @@ struct AskView<Tools: View>: View {
                         }
                     }
                     if let durable {
-                        durablePendingAnswerArea(durable, presentation: presentation)
+                        if durable.submittedTurn == nil {
+                            durablePendingAnswerArea(durable, presentation: presentation)
+                        }
                         durableStatusArea(durable)
                             .id(AskScrollTarget.assistantFeedback)
                     }
@@ -398,7 +430,7 @@ struct AskView<Tools: View>: View {
             }
             .onChange(of: model.entries.last?.id, initial: true) { _, id in
                 pickedTurn = nil
-                if let id, focusRequest == nil {
+                if let id, focusRequest == nil, id != durable?.submittedTurn?.entryID {
                     if durable?.submittedTurn == nil || followsSubmittedTurn {
                         scrollPosition.scrollTo(id: AskScrollTarget.turn(id), anchor: .top)
                     }
@@ -406,12 +438,12 @@ struct AskView<Tools: View>: View {
             }
             .onChange(of: durable?.submittedTurn?.runID) { _, id in
                 if id != nil, followsSubmittedTurn, focusRequest == nil {
-                    proxy.scrollTo(AskScrollTarget.pendingAnswer, anchor: .bottom)
+                    proxy.scrollTo(durable?.submittedTurn?.entryID.map(AskScrollTarget.turn) ?? .pendingAnswer, anchor: .bottom)
                 }
             }
             .onChange(of: durable?.resolvedAnswer?.answerID) { _, id in
                 if id != nil, followsSubmittedTurn, focusRequest == nil {
-                    proxy.scrollTo(AskScrollTarget.pendingAnswer, anchor: .bottom)
+                    proxy.scrollTo(durable?.submittedTurn?.entryID.map(AskScrollTarget.turn) ?? .pendingAnswer, anchor: .bottom)
                 }
             }
             .task(id: durable?.snapshot?.hasPendingRunIntent == true && durable?.isSending != true) {
@@ -446,7 +478,7 @@ struct AskView<Tools: View>: View {
                       durable?.submittedTurn?.runID == runID else { return }
                 let transaction = Transaction(animation: nil)
                 withTransaction(transaction) {
-                    proxy.scrollTo(AskScrollTarget.pendingAnswer, anchor: .bottom)
+                    proxy.scrollTo(durable?.submittedTurn?.entryID.map(AskScrollTarget.turn) ?? .pendingAnswer, anchor: .bottom)
                 }
             }
             .task(id: focusRequest) {
@@ -516,8 +548,9 @@ struct AskView<Tools: View>: View {
         }
     }
 
-    private func timeline(for model: AskModel) -> [AskTimelineItem] {
-        var items = model.entries.map(AskTimelineItem.turn)
+    private func timeline(for model: AskModel, provisional: AskModel.Entry? = nil) -> [AskTimelineItem] {
+        var items = model.entries.filter { $0.id != provisional?.id }.map(AskTimelineItem.turn)
+        if let provisional { items.append(.turn(provisional)) }
         if let list = model.packingList { items.append(.packingList(list)) }
         items.append(contentsOf: model.purchaseDecisions.map(AskTimelineItem.purchase))
         items.append(contentsOf: model.photoImports.batches.map(AskTimelineItem.importReview))
@@ -849,6 +882,7 @@ struct AskView<Tools: View>: View {
 
     private func canSend(_ model: AskModel) -> Bool {
         if !attachments.isEmpty { return !model.isRestoring }
+        if durable?.hasUnsettledSubmission == true { return false }
         if durable?.isDurableAskActive == true, durable?.canSubmitQuestion == false { return false }
         return model.canAsk && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -861,6 +895,7 @@ struct AskView<Tools: View>: View {
             isTyping = false
             return
         }
+        guard durable?.hasUnsettledSubmission != true else { return }
         if let durable, durable.isDurableAskActive,
            model.baseOutfit == nil, !model.usesInspiration {
             let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -902,6 +937,12 @@ struct AskView<Tools: View>: View {
                 Text(error)
                     .font(.footnote)
                     .foregroundStyle(Color.danger)
+                if durable.submittedTurn != nil && durable.activeThreadID == nil {
+                    Button("恢复连接") { Task { await durable.enterForeground() } }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accent)
+                        .accessibilityIdentifier("ask.durable.restoreConnection")
+                }
             }
             if let interrupted = durable.activeInterruptedRun, interrupted.runId == dismissedInterruptRunID {
                 Button("继续确认", systemImage: "exclamationmark.bubble") {
@@ -969,6 +1010,7 @@ struct AskView<Tools: View>: View {
                             .foregroundStyle(msg.role == "user" ? Color.label : Color.secondaryLabel)
                             .lineSpacing(4)
                             .textSelection(.enabled)
+                            .accessibilityIdentifier("ask.durable.liveMessage.\(msg.id)")
                     }
                     if !pendingGarments.isEmpty {
                         AskGarmentRow(
@@ -1589,6 +1631,7 @@ private struct AskAnswerComponentsView: View {
     let focusedGarmentID: String?
     let isDurableAnswer: Bool
     let garmentRowTarget: AskScrollTarget?
+    var narrativeIdentifier = "ask.answer"
     let onTrip: (Int?) -> Void
 
     var body: some View {
@@ -1603,7 +1646,7 @@ private struct AskAnswerComponentsView: View {
                         .foregroundStyle(Color.secondaryLabel)
                         .lineSpacing(4)
                         .textSelection(.enabled)
-                        .accessibilityIdentifier("ask.answer")
+                        .accessibilityIdentifier(narrativeIdentifier)
                 case let .styling(styling, needsOutfitUpdate):
                     NavigationLink(value: styling) {
                         AskStylingComponent(styling: styling, needsOutfitUpdate: needsOutfitUpdate)
@@ -1761,6 +1804,10 @@ private struct AskEntryView: View {
     let garments: [AskGarment]
     var isDurableAnswer = false
     var focusedGarmentID: String? = nil
+    var isProvisional = false
+    var isResolving = false
+    var resolutionError: String? = nil
+    var onRetryResolution: () -> Void = {}
     var onTrip: (Int?) -> Void = { _ in }
 
     var body: some View {
@@ -1769,6 +1816,7 @@ private struct AskEntryView: View {
             Text(entry.question)
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Color.label)
+                .accessibilityIdentifier("ask.question.\(entry.id)")
             switch entry.state {
             case .asking:
                 HStack(spacing: Spacing.tight) {
@@ -1796,9 +1844,24 @@ private struct AskEntryView: View {
                     focusedGarmentID: focusedGarmentID,
                     isDurableAnswer: isDurableAnswer,
                     garmentRowTarget: .answerGarments(entry.id),
+                    narrativeIdentifier: isProvisional ? "ask.durable.liveMessage.\(entry.id)" : "ask.answer",
                     onTrip: onTrip
                 )
-                if model.canGiveFeedback(entry) { feedback }
+                if isProvisional {
+                    if isResolving && text.isEmpty {
+                        Text("正在取回回答…")
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondaryLabel)
+                            .accessibilityIdentifier("ask.durable.resolvingAnswer")
+                    }
+                    if let resolutionError {
+                        Text(resolutionError).font(.footnote).foregroundStyle(Color.secondaryLabel)
+                        Button("重新读取回答", action: onRetryResolution)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accent)
+                            .accessibilityIdentifier("ask.durable.retryResolveAnswer")
+                    }
+                } else if model.canGiveFeedback(entry) { feedback }
             case .unavailable:
                 note("问问暂时还答不了，可以稍后重试。")
                 recovery

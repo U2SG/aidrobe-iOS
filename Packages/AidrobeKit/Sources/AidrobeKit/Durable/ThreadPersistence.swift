@@ -228,6 +228,41 @@ public struct PersistedThreadRecord: Codable, Sendable, Equatable {
     }
 }
 
+/// The active Ask tab's recovery pointer, independent of a business conversation
+/// ID (the first Run may be admitted long before its domain commit exists).
+/// The actual HTTP retry intent and cursor remain in PersistedThreadRecord.
+public struct DurableAskRecoveryRecord: Codable, Sendable, Equatable {
+    public let scope: DurableThreadScope
+    public let runId: String
+    public let question: String
+    public let previousAnswerId: String?
+    public let previousMessageIds: Set<String>
+    public let previousCommitId: String?
+    public let createdAt: Date
+
+    public init(scope: DurableThreadScope, runId: String, question: String,
+                previousAnswerId: String?, previousMessageIds: Set<String>,
+                previousCommitId: String?, createdAt: Date) {
+        self.scope = scope
+        self.runId = runId
+        self.question = question
+        self.previousAnswerId = previousAnswerId
+        self.previousMessageIds = previousMessageIds
+        self.previousCommitId = previousCommitId
+        self.createdAt = createdAt
+    }
+
+    public static func storageKey(serverURL: String, accountId: String, productCode: String) -> String {
+        let raw = "active-ask|\(serverURL)|\(accountId)|\(productCode)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return "active-ask-" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public var storageKey: String {
+        Self.storageKey(serverURL: scope.serverURL, accountId: scope.accountId, productCode: scope.productCode)
+    }
+}
+
 // MARK: - Transactional Storage Protocol & Implementations
 
 public protocol DurableThreadStorage: Sendable {
@@ -236,6 +271,9 @@ public protocol DurableThreadStorage: Sendable {
     func remove(scope: DurableThreadScope) async throws
     func clear(accountId: String) async throws
     func clearAll() async throws
+    func loadActiveAsk(serverURL: String, accountId: String, productCode: String) async throws -> DurableAskRecoveryRecord?
+    func saveActiveAsk(_ record: DurableAskRecoveryRecord) async throws
+    func removeActiveAsk(serverURL: String, accountId: String, productCode: String, expectedRunId: String?) async throws
     func loadConversationBinding(
         serverURL: String,
         accountId: String,
@@ -289,6 +327,37 @@ public actor DurableThreadFileStore: DurableThreadStorage {
 
     private func fileURL(for scope: DurableThreadScope) -> URL {
         directory.appending(path: "\(scope.storageKey).json")
+    }
+
+    private func activeAskURL(serverURL: String, accountId: String, productCode: String) -> URL {
+        let key = DurableAskRecoveryRecord.storageKey(serverURL: serverURL, accountId: accountId, productCode: productCode)
+        return directory.appending(path: "\(key).json")
+    }
+
+    public func loadActiveAsk(serverURL: String, accountId: String, productCode: String) async throws -> DurableAskRecoveryRecord? {
+        let url = activeAskURL(serverURL: serverURL, accountId: accountId, productCode: productCode)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let record = try JSONDecoder().decode(DurableAskRecoveryRecord.self, from: Data(contentsOf: url))
+        guard record.scope.serverURL == serverURL, record.scope.accountId == accountId,
+              record.scope.productCode == productCode else { return nil }
+        return record
+    }
+
+    public func saveActiveAsk(_ record: DurableAskRecoveryRecord) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(record)
+        try data.write(to: activeAskURL(serverURL: record.scope.serverURL, accountId: record.scope.accountId,
+                                        productCode: record.scope.productCode), options: .atomic)
+    }
+
+    public func removeActiveAsk(serverURL: String, accountId: String, productCode: String, expectedRunId: String?) async throws {
+        let url = activeAskURL(serverURL: serverURL, accountId: accountId, productCode: productCode)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if let expectedRunId {
+            let record = try JSONDecoder().decode(DurableAskRecoveryRecord.self, from: Data(contentsOf: url))
+            guard record.runId == expectedRunId else { return }
+        }
+        try FileManager.default.removeItem(at: url)
     }
 
     private func bindingURL(
@@ -422,7 +491,12 @@ public actor DurableThreadFileStore: DurableThreadStorage {
         ) else { return }
         for url in files where url.pathExtension == "json" {
             guard let data = try? Data(contentsOf: url) else { continue }
-            if url.lastPathComponent.hasPrefix("binding-") {
+            if url.lastPathComponent.hasPrefix("active-ask-") {
+                if let record = try? JSONDecoder().decode(DurableAskRecoveryRecord.self, from: data),
+                   record.scope.accountId == accountId {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            } else if url.lastPathComponent.hasPrefix("binding-") {
                 if let binding = try? JSONDecoder().decode(DurableConversationThreadBinding.self, from: data),
                    binding.accountId == accountId {
                     try? FileManager.default.removeItem(at: url)
@@ -453,6 +527,7 @@ public actor DurableThreadFileStore: DurableThreadStorage {
 public actor InMemoryDurableThreadStore: DurableThreadStorage {
     private var records: [DurableThreadScope: Data] = [:]
     private var bindings: [String: Data] = [:]
+    private var activeAsks: [String: DurableAskRecoveryRecord] = [:]
     private var failNextSave = false
 
     public init() {}
@@ -552,7 +627,22 @@ public actor InMemoryDurableThreadStore: DurableThreadStorage {
         bindings.removeValue(forKey: key)
     }
 
+    public func loadActiveAsk(serverURL: String, accountId: String, productCode: String) async throws -> DurableAskRecoveryRecord? {
+        activeAsks[DurableAskRecoveryRecord.storageKey(serverURL: serverURL, accountId: accountId, productCode: productCode)]
+    }
+
+    public func saveActiveAsk(_ record: DurableAskRecoveryRecord) async throws {
+        activeAsks[record.storageKey] = record
+    }
+
+    public func removeActiveAsk(serverURL: String, accountId: String, productCode: String, expectedRunId: String?) async throws {
+        let key = DurableAskRecoveryRecord.storageKey(serverURL: serverURL, accountId: accountId, productCode: productCode)
+        if let expectedRunId, activeAsks[key]?.runId != expectedRunId { return }
+        activeAsks.removeValue(forKey: key)
+    }
+
     public func clear(accountId: String) async throws {
+        activeAsks = activeAsks.filter { $0.value.scope.accountId != accountId }
         records = records.filter { $0.key.accountId != accountId }
         bindings = bindings.filter { _, data in
             guard let binding = try? JSONDecoder().decode(DurableConversationThreadBinding.self, from: data) else {
@@ -565,6 +655,7 @@ public actor InMemoryDurableThreadStore: DurableThreadStorage {
     public func clearAll() async throws {
         records.removeAll()
         bindings.removeAll()
+        activeAsks.removeAll()
     }
 
     public var count: Int { records.count }
