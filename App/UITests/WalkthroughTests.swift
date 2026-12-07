@@ -987,7 +987,7 @@ final class RealDataSimulatorUITests: XCTestCase {
     /// hydration supplies native weather and garment components. The live
     /// phase is captured if observable; the reducer integration test verifies
     /// ordering deterministically without requiring an artificial UI dwell.
-    func testLDurableCanonicalLiveStreamAndStructuredHydration() throws {
+    func testLDurableCanonicalLiveStreamAndStructuredHydration() async throws {
         let env = ProcessInfo.processInfo.environment
         try XCTSkipUnless(env["AIDROBE_DURABLE_CANONICAL_LIVE_UI"] == "1")
         continueAfterFailure = false
@@ -1010,11 +1010,11 @@ final class RealDataSimulatorUITests: XCTestCase {
         try launch()
         tab("问问")
         XCTAssertTrue(input.waitForExistence(timeout: 12))
-        Thread.sleep(forTimeInterval: 2.0) // Capabilities discovery must complete before choosing the Durable path.
+        try await Task.sleep(for: .seconds(2)) // Capabilities discovery must complete before choosing the Durable path.
         let freshConversation = app.buttons["新对话"].firstMatch
         if freshConversation.exists && freshConversation.isEnabled {
             freshConversation.tap()
-            Thread.sleep(forTimeInterval: 0.6)
+            try await Task.sleep(for: .milliseconds(600))
         }
 
         input.tap()
@@ -1060,8 +1060,8 @@ final class RealDataSimulatorUITests: XCTestCase {
                 try shot("L02-live-message-before-structured-hydration")
                 break
             }
-            if finalAnswer.exists && weather.exists && garment.exists { break }
-            Thread.sleep(forTimeInterval: 0.1)
+            if finalAnswer.exists && weather.exists { break }
+            try await Task.sleep(for: .milliseconds(100))
         }
         // An actual provider may deliver RUN_FINISHED immediately after the
         // last delta. Do not force a product delay to satisfy UI polling.
@@ -1072,21 +1072,73 @@ final class RealDataSimulatorUITests: XCTestCase {
         let settleDeadline = Date().addingTimeInterval(90)
         var settled = false
         while Date() < settleDeadline {
-            if confirmed.exists && finalAnswer.exists && weather.exists && garment.exists {
+            if confirmed.exists && finalAnswer.exists && weather.exists {
                 settled = true
                 break
             }
-            Thread.sleep(forTimeInterval: 0.2)
+            try await Task.sleep(for: .milliseconds(200))
         }
         XCTAssertTrue(settled, "The completed Run must hydrate its canonical answer and structured components")
+        XCTAssertTrue(garment.waitForExistence(timeout: 5), "The verified wardrobe item must be rendered")
         XCTAssertTrue(app.staticTexts.matching(identifier: stableQuestionID).firstMatch.exists)
         XCTAssertEqual(app.staticTexts.matching(identifier: stableQuestionID).count, 1)
         XCTAssertFalse(liveMessage.exists, "The final answer must not duplicate live prose")
         XCTAssertNotEqual(finalAnswer.label.trimmingCharacters(in: .whitespacesAndNewlines), "已保存这条回答。")
-        XCTAssertTrue(weather.label.contains("深圳"))
-        XCTAssertTrue(weather.label.contains("小雨"))
-        XCTAssertTrue(weather.label.contains("28°"))
-        XCTAssertTrue(weather.label.contains("80%"))
+        // Real providers may select current conditions or the daily forecast.
+        // Resolve the exact answer through the original Run, never through
+        // "latest history" or a hard-coded forecast. Only the isolated dev
+        // API is permitted (asserted before launch).
+        let runPrefix = "ask.question."
+        XCTAssertTrue(stableQuestionID.hasPrefix(runPrefix))
+        let runID = String(stableQuestionID.dropFirst(runPrefix.count))
+        XCTAssertNotNil(UUID(uuidString: runID))
+        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:18081"))
+
+        func readObject(_ path: String) async throws -> [String: Any] {
+            var request = URLRequest(url: base.appending(path: path), timeoutInterval: 10)
+            request.setValue(expectedUser, forHTTPHeaderField: "X-User-Id")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, path)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        let run = try await readObject("platform/v1/runs/\(runID)")
+        XCTAssertEqual((run["run_id"] as? String)?.lowercased(), runID.lowercased())
+        XCTAssertEqual(run["status"] as? String, "completed")
+        XCTAssertEqual(run["outcome_code"] as? String, "committed")
+        let threadID = try XCTUnwrap(run["thread_id"] as? String)
+        let snapshot = try await readObject("platform/v1/threads/\(threadID)/snapshot")
+        let state = try XCTUnwrap(snapshot["state_projection"] as? [String: Any])
+        let aidrobe = try XCTUnwrap(state["aidrobe"] as? [String: Any])
+        let answerID = try XCTUnwrap(aidrobe["answer_id"] as? String)
+        XCTAssertEqual((aidrobe["item_ids"] as? [String])?.map { $0.lowercased() }, [itemID.lowercased()])
+        let durable = try XCTUnwrap(state["com.example.durable"] as? [String: Any])
+        let commit = try XCTUnwrap(durable["domain_commit"] as? [String: Any])
+        XCTAssertEqual(commit["status"] as? String, "confirmed")
+        let revisions = try XCTUnwrap(commit["domain_revisions"] as? [[String: Any]])
+        let conversationID = try XCTUnwrap(revisions.first {
+            $0["aggregate_type"] as? String == "ask_conversation"
+        }?["aggregate_id"] as? String)
+        let conversation = try await readObject("v1/ask/conversations/\(conversationID)")
+        let messages = try XCTUnwrap(conversation["messages"] as? [[String: Any]])
+        let answer = try XCTUnwrap(messages.first {
+            $0["role"] as? String == "assistant" && $0["ask_session_id"] as? String == answerID
+        })
+        XCTAssertEqual((answer["item_refs"] as? [String])?.map { $0.lowercased() }, [itemID.lowercased()])
+        let weatherContexts = try XCTUnwrap(answer["weather_contexts"] as? [[String: Any]])
+        let expectedWeather = try XCTUnwrap(weatherContexts.first)
+        let city = try XCTUnwrap(expectedWeather["location_name"] as? String)
+        let condition = try XCTUnwrap(expectedWeather["condition"] as? String)
+        let temperature = try XCTUnwrap(expectedWeather["temperature_c"] as? Double)
+        let rain = try XCTUnwrap(expectedWeather["rain_probability"] as? Double)
+        let kind = try XCTUnwrap(expectedWeather["kind"] as? String)
+        XCTAssertTrue(["current", "daily_forecast"].contains(kind))
+        XCTAssertTrue(city.contains("深圳"))
+        XCTAssertTrue(weather.label.contains(city))
+        XCTAssertTrue(weather.label.contains(condition))
+        XCTAssertTrue(weather.label.contains("\(Int(temperature.rounded()))°"))
+        XCTAssertTrue(weather.label.contains("降雨概率 \(Int((rain * 100).rounded()))%"))
+        print("DURABLE_ACCEPTANCE_CANONICAL_WEATHER=\(kind),\(condition),\(temperature),\(rain)")
         XCTAssertTrue(garment.label.contains(itemName))
         XCTAssertEqual(
             app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.garment.")).count,
