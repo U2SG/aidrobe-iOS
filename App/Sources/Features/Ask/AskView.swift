@@ -344,6 +344,9 @@ struct AskView<Tools: View>: View {
                                 resolutionError: provisional?.id == entry.id && durable?.submittedTurnAwaitingProjection == false
                                     ? durable?.answerResolutionError : nil,
                                 onRetryResolution: { durable?.retryResolveConfirmedAnswer() },
+                                onStructuredComponentsPresented: { canonical in
+                                    durable?.recordStructuredComponentsPresented(entryID: entry.id, canonical: canonical)
+                                },
                                 onTrip: { days in
                                     isTyping = false
                                     let source: PackingDesignSource?
@@ -1797,6 +1800,11 @@ private struct AskTripComponent: View {
     }
 }
 
+private struct AskStructuredPresentationKey: Equatable {
+    let componentKinds: [AskAnswerComponentKind]
+    let canonical: Bool
+}
+
 /// One question and what came back.
 private struct AskEntryView: View {
     let entry: AskModel.Entry
@@ -1808,6 +1816,7 @@ private struct AskEntryView: View {
     var isResolving = false
     var resolutionError: String? = nil
     var onRetryResolution: () -> Void = {}
+    var onStructuredComponentsPresented: (Bool) -> Void = { _ in }
     var onTrip: (Int?) -> Void = { _ in }
 
     var body: some View {
@@ -1847,6 +1856,15 @@ private struct AskEntryView: View {
                     narrativeIdentifier: isProvisional ? "ask.durable.liveMessage.\(entry.id)" : "ask.answer",
                     onTrip: onTrip
                 )
+                .onChange(of: AskStructuredPresentationKey(
+                    componentKinds: composition.components.map(\.kind).filter { $0 != .narrative },
+                    canonical: !isProvisional
+                ), initial: true) { _, presentation in
+                    // View presentation, not remote image download or pixels-on-screen.
+                    if !presentation.componentKinds.isEmpty {
+                        onStructuredComponentsPresented(presentation.canonical)
+                    }
+                }
                 if isProvisional {
                     if isResolving && text.isEmpty {
                         Text("正在取回回答…")

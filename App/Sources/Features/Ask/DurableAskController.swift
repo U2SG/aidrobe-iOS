@@ -1,6 +1,35 @@
 import AidrobeKit
 import Foundation
+import OSLog
 import SwiftUI
+
+/// Process-local user-perceived latency, never persisted or reconstructed
+/// from historical timestamps. Missing observations remain nil.
+struct AskRunTiming: Equatable {
+    enum Milestone: String, Hashable {
+        case firstActivity = "first_activity"
+        case firstStreamText = "first_stream_text"
+        case firstAnswerText = "first_answer_text"
+        case terminal
+        case canonicalHydration = "canonical_hydration"
+        case firstStructuredComponent = "first_structured_component"
+        case canonicalComponentsPresented = "canonical_components_presented"
+    }
+
+    let runID: String
+    let startedAt: ContinuousClock.Instant
+    private(set) var elapsedMilliseconds: [Milestone: Int64] = [:]
+    var interrupted = false
+
+    @discardableResult
+    mutating func mark(_ milestone: Milestone, at now: ContinuousClock.Instant) -> Int64? {
+        guard elapsedMilliseconds[milestone] == nil, now >= startedAt else { return nil }
+        let parts = startedAt.duration(to: now).components
+        let milliseconds = parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000
+        elapsedMilliseconds[milestone] = milliseconds
+        return milliseconds
+    }
+}
 
 /// Bridges the serialized `DurableThreadSession` actor to SwiftUI (`@MainActor`),
 /// wiring capabilities discovery, native `ui.focus_garment_slot` routing,
@@ -39,6 +68,9 @@ final class DurableAskController {
     }
 
     private(set) var submittedTurn: SubmittedTurn?
+    private(set) var runTiming: AskRunTiming?
+    private var timingMessageIDs: Set<String> = []
+    private let timingLogger = Logger(subsystem: "app.aidrobe.ios", category: "AskTiming")
     private(set) var availability: Availability = .unknown
     private(set) var capabilities: CapabilitiesResponse?
     private(set) var snapshot: DurableSessionSnapshot?
@@ -482,6 +514,8 @@ final class DurableAskController {
         let pendingWrite = submissionPersistenceTask
         if !preservingSubmission {
             submittedTurn = nil
+            runTiming = nil
+            timingMessageIDs.removeAll()
             submissionAdmissionFailed = false
             isSending = false
         }
@@ -525,6 +559,8 @@ final class DurableAskController {
         }
         isInvalidated = true
         submittedTurn = nil
+        runTiming = nil
+        timingMessageIDs.removeAll()
         submissionAdmissionFailed = false
         isViewVisible = false
         updatesTask?.cancel()
@@ -571,6 +607,8 @@ final class DurableAskController {
         guard !trimmed.isEmpty, trimmed.count <= 2000 else { return false }
 
         let runID = UUID().uuidString
+        runTiming = AskRunTiming(runID: runID, startedAt: ContinuousClock().now)
+        timingMessageIDs.removeAll()
         let needsThread = session == nil || snapshot?.isThreadUnavailable == true
         submittedTurn = SubmittedTurn(
             runID: runID, question: trimmed,
@@ -734,6 +772,7 @@ final class DurableAskController {
     private func applySnapshot(_ next: DurableSessionSnapshot) {
         guard isActiveAccount else { return }
         snapshot = next
+        observeRunTiming(next)
         if case let .upgradeRequired(digest) = next.connectionState {
             availability = .upgradeRequired(serverDigest: digest)
         }
@@ -789,6 +828,71 @@ final class DurableAskController {
                 guard let self, self.isActiveAccount else { return }
                 await self.wardrobe.load()
             }
+        }
+    }
+
+    // MARK: - Process-local latency observations
+
+    private func markTiming(_ milestone: AskRunTiming.Milestone, at now: ContinuousClock.Instant = ContinuousClock().now) {
+        guard isActiveAccount, var timing = runTiming, timing.runID == submittedTurn?.runID,
+              let elapsed = timing.mark(milestone, at: now) else { return }
+        runTiming = timing
+        // Only an opaque Run ID, stage, duration and interruption flag; no
+        // question, answer, account, item IDs, provider payload or credentials.
+        timingLogger.notice(
+            "run=\(timing.runID, privacy: .public) milestone=\(milestone.rawValue, privacy: .public) elapsed_ms=\(elapsed) interrupted=\(timing.interrupted)"
+        )
+    }
+
+    private func observeRunTiming(_ next: DurableSessionSnapshot) {
+        guard var timing = runTiming, let turn = submittedTurn, timing.runID == turn.runID else { return }
+        switch next.connectionState {
+        case .backgrounded, .reconnecting, .unavailable:
+            if !timing.interrupted {
+                timing.interrupted = true
+                runTiming = timing
+            }
+        default:
+            break
+        }
+        guard let run = next.projection.runs[turn.runID] else { return }
+        let now = ContinuousClock().now
+        if !run.activities.isEmpty { markTiming(.firstActivity, at: now) }
+        if supportsCanonicalAnswerStream, runTiming?.elapsedMilliseconds[.firstStreamText] == nil {
+            // A message is attributed only via this Run's open-message set;
+            // new IDs in the global Thread alone may belong to another device.
+            let openIDs = next.projection.runtimeProjection["runs"]?[turn.runID]?["openMessages"]?
+                .arrayValue?.compactMap(\.stringValue) ?? []
+            timingMessageIDs.formUnion(openIDs)
+            if currentTurnProjectedMessages.contains(where: {
+                timingMessageIDs.contains($0.id) && $0.role == "assistant"
+                    && !Self.isGenericSavedAck($0.content)
+                    && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                markTiming(.firstStreamText, at: now)
+                markTiming(.firstAnswerText, at: now)
+            }
+        }
+        if run.isTerminal { markTiming(.terminal, at: now) }
+    }
+
+    private func recordHydratedTiming(answerID: String?) {
+        guard submittedRun != nil, !submittedTurnAwaitingProjection,
+              confirmedAnswerID == nil || confirmedAnswerID == answerID else { return }
+        let now = ContinuousClock().now
+        // Legacy or snapshot-only catch-up may have no attributable live
+        // TEXT_MESSAGE_CONTENT. Record answer readiness, not an invented delta.
+        markTiming(.firstAnswerText, at: now)
+        markTiming(.canonicalHydration, at: now)
+    }
+
+    func recordStructuredComponentsPresented(entryID: UUID, canonical: Bool) {
+        guard submittedTurn?.entryID == entryID, submittedRun != nil,
+              !submittedTurnAwaitingProjection else { return }
+        let now = ContinuousClock().now
+        markTiming(.firstStructuredComponent, at: now)
+        if canonical, runTiming?.elapsedMilliseconds[.canonicalHydration] != nil {
+            markTiming(.canonicalComponentsPresented, at: now)
         }
     }
 
@@ -876,6 +980,7 @@ final class DurableAskController {
                             tripIntent: assistantMatch.tripIntent
                         )
                         self.answerResolutionError = nil
+                        self.recordHydratedTiming(answerID: assistantMatch.askSessionId ?? answerID)
                         await self.onConfirmedConversation?(response.conversationId, assistantMatch.askSessionId ?? answerID, response)
                         return
                     }
@@ -898,6 +1003,7 @@ final class DurableAskController {
                             tripIntent: item.tripIntent
                         )
                         self.answerResolutionError = nil
+                        self.recordHydratedTiming(answerID: item.askSessionId)
                         if let resolvedConvID = item.conversationId ?? conversationID {
                             await self.onConfirmedConversation?(resolvedConvID, item.askSessionId, nil)
                         }

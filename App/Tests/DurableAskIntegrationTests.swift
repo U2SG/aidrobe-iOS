@@ -1493,18 +1493,28 @@ final class DurableAskIntegrationTests: XCTestCase {
             seq: 2,
             threadId: threadID,
             runId: foreignRunID,
-            eventJSON: """
-            {"type":"STATE_SNAPSHOT","snapshot":{"aidrobe":{"answer_id":"\(foreignAnswerID)","item_ids":[]},"com.example.durable":{"projection_version":1,"domain_commit":{"id":"c-foreign","status":"confirmed","domain_revisions":[{"aggregate_type":"ask_conversation","aggregate_id":"\(foreignConversationID)","revision":0},{"aggregate_type":"ask_session","aggregate_id":"\(foreignAnswerID)","revision":1}]}}}}
-            """
+            eventJSON: #"{"type":"ACTIVITY_SNAPSHOT","activityType":"agent.progress","messageId":"foreign-progress","content":{"stage":"processing","progress":50}}"#
         )
         await stream.push(
             seq: 3,
             threadId: threadID,
             runId: foreignRunID,
+            eventJSON: """
+            {"type":"STATE_SNAPSHOT","snapshot":{"aidrobe":{"answer_id":"\(foreignAnswerID)","item_ids":[]},"com.example.durable":{"projection_version":1,"domain_commit":{"id":"c-foreign","status":"confirmed","domain_revisions":[{"aggregate_type":"ask_conversation","aggregate_id":"\(foreignConversationID)","revision":0},{"aggregate_type":"ask_session","aggregate_id":"\(foreignAnswerID)","revision":1}]}}}}
+            """
+        )
+        await stream.push(
+            seq: 4,
+            threadId: threadID,
+            runId: foreignRunID,
             eventJSON: #"{"type":"RUN_FINISHED","threadId":"\#(threadID)","runId":"\#(foreignRunID)","outcome":{"type":"success"}}"#
         )
-        try await waitForAsync { controller.snapshot?.appliedSeq == 3 }
+        try await waitForAsync { controller.snapshot?.appliedSeq == 4 }
         XCTAssertNil(controller.resolvedAnswer, "A completed foreign Run must not resolve the submitted Run's answer")
+        XCTAssertEqual(controller.runTiming?.runID, runID)
+        XCTAssertNil(controller.runTiming?.elapsedMilliseconds[.firstActivity])
+        XCTAssertNil(controller.runTiming?.elapsedMilliseconds[.firstStreamText])
+        XCTAssertNil(controller.runTiming?.elapsedMilliseconds[.terminal])
         let foreignReads = (await http.requests).filter {
             $0.url?.path == "/v1/ask/conversations/\(foreignConversationID)"
         }
@@ -1512,13 +1522,19 @@ final class DurableAskIntegrationTests: XCTestCase {
 
         // Now the submitted Run commits and streams the exact canonical answer.
         await stream.push(
-            seq: 4,
+            seq: 5,
             threadId: threadID,
             runId: runID,
             eventJSON: #"{"type":"RUN_STARTED","threadId":"\#(threadID)","runId":"\#(runID)","protocolVersion":"1.0"}"#
         )
         await stream.push(
-            seq: 5,
+            seq: 6,
+            threadId: threadID,
+            runId: runID,
+            eventJSON: #"{"type":"ACTIVITY_SNAPSHOT","activityType":"agent.progress","messageId":"own-progress","content":{"stage":"processing","progress":50}}"#
+        )
+        await stream.push(
+            seq: 7,
             threadId: threadID,
             runId: runID,
             eventJSON: """
@@ -1526,24 +1542,24 @@ final class DurableAskIntegrationTests: XCTestCase {
             """
         )
         await stream.push(
-            seq: 6,
+            seq: 8,
             threadId: threadID,
             runId: runID,
             eventJSON: #"{"type":"TEXT_MESSAGE_START","messageId":"m-answer","role":"assistant"}"#
         )
         await stream.push(
-            seq: 7,
+            seq: 9,
             threadId: threadID,
             runId: runID,
             eventJSON: canonicalContentEvent
         )
         await stream.push(
-            seq: 8,
+            seq: 10,
             threadId: threadID,
             runId: runID,
             eventJSON: #"{"type":"TEXT_MESSAGE_END","messageId":"m-answer"}"#
         )
-        try await waitForAsync { controller.snapshot?.appliedSeq == 8 }
+        try await waitForAsync { controller.snapshot?.appliedSeq == 10 }
         XCTAssertNil(controller.resolvedAnswer, "Do not fetch the full conversation before the canonical stream ends")
         XCTAssertEqual(controller.currentTurnProjectedMessages.last?.content, canonicalAnswer)
         let liveEntry = try XCTUnwrap(controller.provisionalEntry(canonicalEntryID: nil, garments: []))
@@ -1554,13 +1570,20 @@ final class DurableAskIntegrationTests: XCTestCase {
             XCTFail("Expected streamed narrative in the stable timeline entry")
         }
         XCTAssertTrue(liveEntry.weatherContexts.isEmpty)
+        let liveTiming = try XCTUnwrap(controller.runTiming)
+        let activityMs = try XCTUnwrap(liveTiming.elapsedMilliseconds[.firstActivity])
+        let firstTextMs = try XCTUnwrap(liveTiming.elapsedMilliseconds[.firstStreamText])
+        XCTAssertLessThanOrEqual(activityMs, firstTextMs)
+        XCTAssertEqual(liveTiming.elapsedMilliseconds[.firstAnswerText], firstTextMs)
+        XCTAssertNil(liveTiming.elapsedMilliseconds[.canonicalHydration])
+        XCTAssertNil(liveTiming.elapsedMilliseconds[.terminal])
         let earlyConversationReads = (await http.requests).filter {
             $0.url?.path == "/v1/ask/conversations/\(conversationID)"
         }
         XCTAssertTrue(earlyConversationReads.isEmpty)
 
         await stream.push(
-            seq: 9,
+            seq: 11,
             threadId: threadID,
             runId: runID,
             eventJSON: #"{"type":"RUN_FINISHED","threadId":"\#(threadID)","runId":"\#(runID)","outcome":{"type":"success"}}"#
@@ -1578,6 +1601,20 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertNil(controller.provisionalEntry(canonicalEntryID: submittedEntry.id, garments: []),
                      "Canonical and provisional rows must never coexist for the same Run")
         XCTAssertEqual(askModel.entries.filter { $0.id == submittedEntry.id }.count, 1)
+        let canonicalTiming = try XCTUnwrap(controller.runTiming)
+        let terminalMs = try XCTUnwrap(canonicalTiming.elapsedMilliseconds[.terminal])
+        let hydrationMs = try XCTUnwrap(canonicalTiming.elapsedMilliseconds[.canonicalHydration])
+        XCTAssertLessThanOrEqual(firstTextMs, terminalMs)
+        XCTAssertLessThanOrEqual(terminalMs, hydrationMs)
+        XCTAssertEqual(canonicalTiming.elapsedMilliseconds[.firstStreamText], firstTextMs)
+        controller.recordStructuredComponentsPresented(entryID: UUID(), canonical: true)
+        XCTAssertNil(controller.runTiming?.elapsedMilliseconds[.firstStructuredComponent])
+        controller.recordStructuredComponentsPresented(entryID: submittedEntry.id, canonical: true)
+        let firstComponent = try XCTUnwrap(controller.runTiming?.elapsedMilliseconds[.firstStructuredComponent])
+        XCTAssertGreaterThanOrEqual(firstComponent, hydrationMs)
+        XCTAssertEqual(controller.runTiming?.elapsedMilliseconds[.canonicalComponentsPresented], firstComponent)
+        controller.recordStructuredComponentsPresented(entryID: submittedEntry.id, canonical: true)
+        XCTAssertEqual(controller.runTiming?.elapsedMilliseconds[.firstStructuredComponent], firstComponent)
         let weatherContexts = try XCTUnwrap(askModel.entries.last?.weatherContexts)
         XCTAssertEqual(weatherContexts.count, 1)
         XCTAssertEqual(weatherContexts[0].locationName, "上海")
@@ -2151,6 +2188,7 @@ final class DurableAskIntegrationTests: XCTestCase {
         try await waitFor { controller2.connectionState == .live && controller2.snapshot?.appliedSeq == 3 }
         XCTAssertEqual(controller2.activeThreadID, threadID)
         XCTAssertEqual(controller2.submittedTurn?.runID, runID)
+        XCTAssertNil(controller2.runTiming, "Do not reconstruct monotonic metrics from a previous process")
         XCTAssertEqual(controller2.submittedTurn?.question, controller1.submittedTurn?.question)
         XCTAssertEqual(controller2.currentTurnProjectedMessages.last?.content, "已经开始回答")
         XCTAssertFalse(controller2.canSubmitQuestion)
