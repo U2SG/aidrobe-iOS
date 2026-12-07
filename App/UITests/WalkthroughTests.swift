@@ -919,6 +919,68 @@ final class RealDataSimulatorUITests: XCTestCase {
         try shot("J04-leftmost-card-restored")
     }
 
+    /// Reopens a completed canonical Ask created by the live API smoke test.
+    /// No new Ask/Provider request is issued: the test validates iOS capability
+    /// discovery, event replay, conversation hydration, weather composition,
+    /// and the native garment card against the already-saved Run.
+    func testKDurableRestoredCanonicalAnswerAndWeather() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DURABLE_RESTORE_UI"] == "1")
+        continueAfterFailure = false
+
+        let expectedUser = try XCTUnwrap(env["AIDROBE_DURABLE_RESTORE_USER_ID"])
+        let question = try XCTUnwrap(env["AIDROBE_DURABLE_RESTORE_QUESTION"])
+        let itemID = try XCTUnwrap(env["AIDROBE_DURABLE_RESTORE_ITEM_ID"])
+        let itemName = try XCTUnwrap(env["AIDROBE_DURABLE_RESTORE_ITEM_NAME"])
+
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        XCTAssertEqual(installed["AIDROBE_API_BASE_URL"] as? String, "http://127.0.0.1:18081")
+        XCTAssertEqual((installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased(), expectedUser.lowercased())
+
+        try launch()
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 12))
+        let history = app.buttons["ask.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 10))
+        history.tap()
+        XCTAssertTrue(app.navigationBars["之前问过"].waitForExistence(timeout: 10))
+
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", question)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 20), "The completed live Ask should be present in conversation history")
+        try shot("K01-live-canonical-history")
+        row.tap()
+
+        let answer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 20), "The saved canonical answer must render in the native Ask timeline")
+        XCTAssertNotEqual(answer.label, "已保存这条回答。")
+        XCTAssertTrue(app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch
+            .waitForExistence(timeout: 20), "The Durable Thread replay must restore its confirmed domain commit")
+
+        let weather = app.descendants(matching: .any)["ask.component.weather"].firstMatch
+        XCTAssertTrue(weather.waitForExistence(timeout: 20), "The structured weather context must become a native weather component")
+        XCTAssertTrue(weather.label.contains("深圳"))
+        XCTAssertTrue(weather.label.contains("小雨"))
+        XCTAssertTrue(weather.label.contains("28°"))
+        XCTAssertTrue(weather.label.contains("80%"))
+
+        let garmentID = "ask.durable.garment.\(itemID.lowercased())"
+        let garment = app.buttons[garmentID].firstMatch
+        XCTAssertTrue(garment.waitForExistence(timeout: 20), "The exact referenced wardrobe item must render as a native garment card")
+        XCTAssertTrue(garment.label.contains(itemName))
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.garment.")).count,
+            1,
+            "The single referenced garment must not be duplicated"
+        )
+        try shot("K02-canonical-answer-weather-and-garment")
+    }
+
     /// Opt-in acceptance against the isolated provider-enabled stack. Fixtures
     /// are synthetic garments created via the real public import API.
     func testHDurableLiveGarmentFocusAndReceipt() throws {
