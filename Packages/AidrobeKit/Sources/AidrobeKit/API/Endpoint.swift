@@ -81,7 +81,7 @@ public enum JSONCoding {
         return encoder
     }()
 
-    static func parseDate(_ raw: String) -> Date? {
+    public static func parseDate(_ raw: String) -> Date? {
         var value = raw
         // Trim sub-millisecond digits ("…:00.123456+00:00" → "…:00.123+00:00").
         if let dot = value.firstIndex(of: ".") {

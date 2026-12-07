@@ -7,9 +7,14 @@ import SwiftUI
 /// entries (purchase check, packing).
 struct AskView<Tools: View>: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var model: AskModel?
+    @State private var durable: DurableAskController?
+    @State private var loadedAccountGeneration: UUID?
+    @State private var dismissedInterruptRunID: String?
     @State private var draft = ""
-    @State private var tripSource: PackingDesignSource?
+    @State private var tripSheet: AskTripSheetPresentation?
     @State private var shopping: AskShoppingPresentation?
     @State private var purchaseToReveal: (conversationID: String, decisionID: String)?
     @State private var showsHistory = false
@@ -18,6 +23,8 @@ struct AskView<Tools: View>: View {
     /// Turns whose question has scrolled up to the pinned bar.
     @State private var passedTurns: Set<UUID> = []
     @State private var isAtBottom = false
+    @State private var followsSubmittedTurn = false
+    @State private var showPendingRetry = false
     /// The question last picked on the rail. It stays current until the page is
     /// dragged by hand, because a jump near the end cannot always bring it to the top.
     @State private var pickedTurn: UUID?
@@ -35,6 +42,10 @@ struct AskView<Tools: View>: View {
     private let suggestions = ["今天降温了，怎么穿", "周五面试穿什么", "哪些衣服很久没穿了", "周末出门两天带什么"]
 
     var body: some View {
+        applyDurableBindings(to: baseContent)
+    }
+
+    private var baseContent: some View {
         // ZStack, not Group: the task that creates the model must attach to something.
         ZStack {
             if let model { page(model) }
@@ -53,14 +64,30 @@ struct AskView<Tools: View>: View {
             }
         }
         .sheet(isPresented: $showsHistory) {
-            if let model { AskHistorySheet(model: model) }
+            if let model {
+                AskHistorySheet(model: model) { item in
+                    if item.conversationId == nil || item.conversationId != model.conversationID {
+                        clearComposer()
+                    }
+                    Task {
+                        await model.reopen(item)
+                        if let durable, durable.isDurableAskActive {
+                            if let convID = item.conversationId ?? model.conversationID {
+                                await durable.attachConversation(id: convID)
+                            } else {
+                                await durable.detach()
+                            }
+                        }
+                    }
+                }
+            }
         }
-        .sheet(item: $tripSource, onDismiss: {
+        .sheet(item: $tripSheet, onDismiss: {
             Task { await model?.refreshSavedDesign() }
-        }) { source in
+        }) { presentation in
             if let model {
                 NewTripSheet(
-                    model: model.packing, source: source, suggestedDays: model.tripDays,
+                    model: model.packing, source: presentation.source, suggestedDays: presentation.suggestedDays,
                     onCreated: { id in
                         model.didCreatePackingList(id)
                         if model.packingListID == id {
@@ -95,143 +122,348 @@ struct AskView<Tools: View>: View {
                 }
             }
         }
-        .task(id: app.stylingChange) {
-            if model == nil {
-                model = AskModel(
-                    api: app.api, wardrobe: app.wardrobe, bookmark: app.conversationBookmark,
-                    onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange,
-                    onWearChange: app.outfitActionsDidChange, pendingWear: app.pendingWear
-                )
+    }
+
+    private var presentedInterruptBinding: Binding<ProjectedRun?> {
+        Binding(
+            get: {
+                guard let run = durable?.activeInterruptedRun,
+                      run.runId != dismissedInterruptRunID else { return nil }
+                return run
+            },
+            set: { newValue in
+                if newValue == nil, let current = durable?.activeInterruptedRun {
+                    dismissedInterruptRunID = current.runId
+                }
             }
-            if let conversationID = app.conversationToDiscuss {
-                await model?.reopenConversation(conversationID)
-                guard !Task.isCancelled else { return }
-                if app.conversationToDiscuss == conversationID { app.conversationToDiscuss = nil }
-                // Keep a failed explicit handoff visible. Loading the previous
-                // bookmark here could make another conversation look successful.
-                return
-            } else if let inspiration = app.inspirationToDiscuss {
-                model?.beginDesign(from: inspiration)
-                app.inspirationToDiscuss = nil
-                draft = AskModel.inspirationPrompt
-                isTyping = true
-            } else if let outfit = app.outfitToDiscuss {
-                model?.beginDesign(from: outfit)
-                app.outfitToDiscuss = nil
+        )
+    }
+
+    private func applyDurableBindings<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: presentedInterruptBinding) { interruptedRun in
+                if let durable {
+                    DurableInterruptSheet(interruptedRun: interruptedRun, controller: durable)
+                }
             }
-            await model?.load()
+            .task(id: AskLoadKey(stylingChange: app.stylingChange, accountDataGeneration: app.accountDataGeneration)) {
+                await initializeAndLoad()
+            }
+            .onChange(of: app.accountDataGeneration) { _, _ in
+                resetForAccountDataChange()
+            }
+            .onAppear { durable?.isViewVisible = true }
+            .onDisappear { durable?.isViewVisible = false }
+            .onChange(of: scenePhase) { _, phase in
+                guard let durable else { return }
+                switch phase {
+                case .background:
+                    Task { await durable.enterBackground() }
+                case .active:
+                    Task { await durable.enterForeground() }
+                default:
+                    break
+                }
+            }
+            .onChange(of: model?.conversationID) { _, newID in
+                guard let durable, durable.isDurableAskActive, let newID else { return }
+                Task { await durable.attachConversation(id: newID) }
+            }
+            .onChange(of: durable?.activeInterruptedRun?.runId) { _, runID in
+                if runID != dismissedInterruptRunID {
+                    dismissedInterruptRunID = nil
+                }
+            }
+            .task { await app.loadPreferencesIfNeeded() }
+    }
+
+    private func resetForAccountDataChange() {
+        if let existing = durable {
+            app.unregisterDurableAskController(existing)
+            Task { await existing.invalidateForAccountChange() }
         }
-        .task { await app.loadPreferencesIfNeeded() }
+        durable = nil
+        model = nil
+        loadedAccountGeneration = nil
+        dismissedInterruptRunID = nil
+        draft = ""
+        attachments = []
+        passedTurns = []
+        pickedTurn = nil
+        followsSubmittedTurn = false
+        showPendingRetry = false
+    }
+
+    private func initializeAndLoad() async {
+        let currentGeneration = app.accountDataGeneration
+        if loadedAccountGeneration != currentGeneration || durable?.isInvalidated == true {
+            resetForAccountDataChange()
+        }
+        if model == nil {
+            let created = AskModel(
+                api: app.api, wardrobe: app.wardrobe, bookmark: app.conversationBookmark,
+                onRevision: app.stylingDidChange, onFavoritesChange: app.favoritesDidChange,
+                onWearChange: app.outfitActionsDidChange, pendingWear: app.pendingWear
+            )
+            model = created
+            loadedAccountGeneration = currentGeneration
+            if let accountID = app.durableAccountID {
+                let controller = DurableAskController(
+                    api: app.api,
+                    wardrobe: app.wardrobe,
+                    accountID: accountID
+                )
+                controller.resolveGarments = { [weak created] ids in
+                    created?.garments(ids: ids, snapshots: []) ?? []
+                }
+                controller.visibleStylingItemIDs = { [weak created] in
+                    Set(created?.styling?.outfit.items.map(\.itemId) ?? [])
+                }
+                controller.onConfirmedConversation = { [weak created] conversationID, answerID, response in
+                    _ = await created?.syncConfirmedConversation(conversationID, answerID: answerID, prefetched: response)
+                }
+                app.registerDurableAskController(controller)
+                durable = controller
+            }
+        }
+        if let durable {
+            durable.isViewVisible = true
+            await durable.probeCapabilities()
+        }
+        guard !Task.isCancelled, app.accountDataGeneration == currentGeneration else { return }
+        if let conversationID = app.conversationToDiscuss {
+            await model?.reopenConversation(conversationID)
+            guard !Task.isCancelled else { return }
+            if app.conversationToDiscuss == conversationID { app.conversationToDiscuss = nil }
+            if let durable, durable.isDurableAskActive {
+                await durable.attachConversation(id: conversationID)
+            }
+            // Keep a failed explicit handoff visible. Loading the previous
+            // bookmark here could make another conversation look successful.
+            return
+        } else if let inspiration = app.inspirationToDiscuss {
+            model?.beginDesign(from: inspiration)
+            app.inspirationToDiscuss = nil
+            draft = AskModel.inspirationPrompt
+            isTyping = true
+        } else if let outfit = app.outfitToDiscuss {
+            model?.beginDesign(from: outfit)
+            app.outfitToDiscuss = nil
+        }
+        await model?.load()
+        if let durable, durable.isDurableAskActive, let id = model?.conversationID {
+            await durable.attachConversation(id: id)
+        }
     }
 
     private func page(_ model: AskModel) -> some View {
         @Bindable var model = model
         @Bindable var actions = model.outfitActions
-        return ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.section) {
-                header(model)
-                if model.usesInspiration { inspirationReference(model) }
-                if let base = model.baseOutfit, model.entries.isEmpty {
-                    VStack(alignment: .leading, spacing: Spacing.control) {
-                        SectionHeading(title: "从这一套接着聊")
-                        Text(base.title).font(.display(22, relativeTo: .title2))
-                        OutfitBoard(items: model.outfitActions.boardItems(for: base, useOriginalPhotoFallback: true))
-                        Text("想保留哪件，或者哪里想调整？")
-                            .font(.subheadline).foregroundStyle(Color.secondaryLabel)
-                    }
-                }
-                if model.isRestoring { ProgressView("正在取回这段对话…") }
-                if let failure = model.restorationFailure {
-                    VStack(alignment: .leading, spacing: Spacing.tight) {
-                        Text(failure).font(.subheadline).foregroundStyle(Color.secondaryLabel)
-                        if model.canRetryRestore {
-                            Button("重新读取") { Task { await model.retryRestore() } }
-                                .buttonStyle(.glass)
-                                .disabled(model.isBusy)
+        let presentation = AskGarmentPresentation(
+            entries: model.entries,
+            answerID: durable?.confirmedAnswerID ?? durable?.resolvedAnswer?.answerID,
+            projectedGarments: durable?.recommendedGarments ?? [],
+            currentOutfitID: model.styling?.outfit.outfitId,
+            currentOutfitItemIDs: Set(model.styling?.outfit.items.map(\.itemId) ?? [])
+        )
+        let destination = presentation.destination(for: durable?.focusedGarmentID)
+        let questionCrossingY = topInset + 24
+        let focusRequest = durable.flatMap { controller in
+            destination.map { AskFocusScrollRequest(nonce: controller.focusRequestNonce, target: $0.scrollTarget) }
+        }
+        let streamScrollKey = AskStreamScrollKey(
+            runID: durable?.submittedTurn?.runID,
+            messageID: durable?.currentTurnProjectedMessages.last?.id,
+            contentLength: durable?.currentTurnProjectedMessages.last?.content.count ?? 0,
+            followsSubmittedTurn: followsSubmittedTurn && focusRequest == nil
+                && (presentation.answerEntryID == nil || durable?.submittedTurnAwaitingProjection == true)
+        )
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: Spacing.section) {
+                    header(model)
+                    if model.usesInspiration { inspirationReference(model) }
+                    if let base = model.baseOutfit, model.entries.isEmpty {
+                        VStack(alignment: .leading, spacing: Spacing.control) {
+                            SectionHeading(title: "从这一套接着聊")
+                            Text(base.title).font(.display(22, relativeTo: .title2))
+                            OutfitBoard(items: model.outfitActions.boardItems(for: base, useOriginalPhotoFallback: true))
+                            Text("想保留哪件，或者哪里想调整？")
+                                .font(.subheadline).foregroundStyle(Color.secondaryLabel)
                         }
                     }
-                }
-                if model.styling != nil || model.designBrief != nil {
-                    currentDesign(model)
-                        .id(AskScrollTarget.currentOutfit)
-                }
-                ForEach(timeline(for: model)) { item in
-                    switch item {
-                    case let .turn(entry):
-                        AskEntryView(entry: entry, model: model)
-                            .id(item.id)
-                            .onGeometryChange(for: Bool.self) {
-                                $0.frame(in: .scrollView).minY < topInset + 24
-                            } action: { passed in
-                                if passed { passedTurns.insert(entry.id) } else { passedTurns.remove(entry.id) }
+                    if model.isRestoring { ProgressView("正在取回这段对话…") }
+                    if let failure = model.restorationFailure {
+                        VStack(alignment: .leading, spacing: Spacing.tight) {
+                            Text(failure).font(.subheadline).foregroundStyle(Color.secondaryLabel)
+                            if model.canRetryRestore {
+                                Button("重新读取") { Task { await model.retryRestore() } }
+                                    .buttonStyle(.glass)
+                                    .disabled(model.isBusy)
                             }
-                    case let .packingList(list):
-                        savedPackingList(list)
-                            .id(item.id)
-                    case let .purchase(decision):
-                        savedPurchase(decision, model: model)
-                            .id(item.id)
-                    case let .importReview(batch):
-                        AskPhotoImportCard(model: model.photoImports, batchID: batch.id, showsPrice: app.tracksItemCosts)
-                            .id(item.id)
+                        }
+                    }
+                    if model.styling != nil || model.designBrief != nil {
+                        currentDesign(model, focusedGarmentID: destination == .currentOutfit ? durable?.focusedGarmentID : nil)
+                            .id(AskScrollTarget.currentOutfit)
+                    }
+                    ForEach(timeline(for: model)) { item in
+                        switch item {
+                        case let .turn(entry):
+                            AskEntryView(
+                                entry: entry, model: model, garments: presentation.garments(for: entry),
+                                isDurableAnswer: presentation.answerEntryID == entry.id,
+                                focusedGarmentID: destination == .answer(entry.id) ? durable?.focusedGarmentID : nil,
+                                onTrip: { days in
+                                    isTyping = false
+                                    let source: PackingDesignSource?
+                                    if let styling = entry.styling {
+                                        source = PackingDesignSource(
+                                            conversationID: styling.conversationId, revision: styling.revision
+                                        )
+                                    } else if let conversationID = entry.conversationID ?? model.conversationID,
+                                              let revision = entry.expectedRevision ?? model.expectedRevision {
+                                        source = PackingDesignSource(conversationID: conversationID, revision: revision)
+                                    } else {
+                                        source = nil
+                                    }
+                                    tripSheet = AskTripSheetPresentation(source: source, suggestedDays: days)
+                                }
+                            )
+                                .id(item.id)
+                                .onGeometryChange(for: Bool.self) {
+                                    $0.frame(in: .scrollView).minY < questionCrossingY
+                                } action: { passed in
+                                    if passed { passedTurns.insert(entry.id) } else { passedTurns.remove(entry.id) }
+                                }
+                        case let .packingList(list):
+                            savedPackingList(list)
+                                .id(item.id)
+                        case let .purchase(decision):
+                            savedPurchase(decision, model: model)
+                                .id(item.id)
+                        case let .importReview(batch):
+                            AskPhotoImportCard(model: model.photoImports, batchID: batch.id, showsPrice: app.tracksItemCosts)
+                                .id(item.id)
+                        }
+                    }
+                    if let durable {
+                        durablePendingAnswerArea(durable, presentation: presentation)
+                        durableStatusArea(durable)
+                            .id(AskScrollTarget.assistantFeedback)
+                    }
+                    if model.shoppingSource != nil {
+                        Button("看看要不要买", systemImage: "bag") {
+                            isTyping = false
+                            openShopping(model)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.large)
+                        .disabled(model.isBusy || model.needsLatestVersion || model.hasUnresolvedQuestion)
+                        .accessibilityIdentifier("ask.shopping")
+                    }
+                    if !model.hasConversation && !model.isRestoring
+                        && (durable?.visibleProjectedMessages.isEmpty ?? true)
+                        && durable?.resolvedAnswer == nil && durable?.submittedTurn == nil {
+                        opening(model)
                     }
                 }
-                if model.shoppingSource != nil {
-                    Button("看看要不要买", systemImage: "bag") {
-                        isTyping = false
-                        openShopping(model)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.large)
-                    .disabled(model.isBusy || model.needsLatestVersion || model.hasUnresolvedQuestion)
-                    .accessibilityIdentifier("ask.shopping")
+                .scrollTargetLayout()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Spacing.screen)
+                .padding(.top, Spacing.tight)
+                .padding(.bottom, Spacing.section)
+            }
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                // `containerSize` excludes the insets; the top one is part of the offset origin.
+                geometry.contentOffset.y + geometry.contentInsets.top + geometry.containerSize.height
+                    >= geometry.contentSize.height - 1
+            } action: { _, atBottom in
+                isAtBottom = atBottom
+            }
+            // A question becomes current once its top is within 24 pt of the pinned bar.
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentInsets.top } action: { _, inset in
+                topInset = inset
+            }
+            .safeAreaBar(edge: .top) { conversationControls(model) }
+            .overlay(alignment: .trailing) { progressRail(model) }
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting {
+                    pickedTurn = nil
+                    followsSubmittedTurn = false
                 }
-                if !model.hasConversation && !model.isRestoring { opening(model) }
             }
-            .scrollTargetLayout()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, Spacing.screen)
-            .padding(.top, Spacing.tight)
-            .padding(.bottom, Spacing.section)
-        }
-        .scrollPosition($scrollPosition)
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            // `containerSize` excludes the insets; the top one is part of the offset origin.
-            geometry.contentOffset.y + geometry.contentInsets.top + geometry.containerSize.height
-                >= geometry.contentSize.height - 1
-        } action: { _, atBottom in
-            isAtBottom = atBottom
-        }
-        // A question becomes current once its top is within 24 pt of the pinned bar.
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentInsets.top } action: { _, inset in
-            topInset = inset
-        }
-        .safeAreaBar(edge: .top) { conversationControls(model) }
-        .overlay(alignment: .trailing) { progressRail(model) }
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        .scrollDismissesKeyboard(.interactively)
-        .onScrollPhaseChange { _, phase in
-            if phase == .interacting { pickedTurn = nil }
-        }
-        .onChange(of: model.entries.last?.id, initial: true) { _, id in
-            pickedTurn = nil
-            if let id {
-                scrollPosition.scrollTo(id: AskScrollTarget.turn(id), anchor: .top)
+            .onChange(of: model.entries.last?.id, initial: true) { _, id in
+                pickedTurn = nil
+                if let id, focusRequest == nil {
+                    if durable?.submittedTurn == nil || followsSubmittedTurn {
+                        scrollPosition.scrollTo(id: AskScrollTarget.turn(id), anchor: .top)
+                    }
+                }
+            }
+            .onChange(of: durable?.submittedTurn?.runID) { _, id in
+                if id != nil, followsSubmittedTurn, focusRequest == nil {
+                    proxy.scrollTo(AskScrollTarget.pendingAnswer, anchor: .bottom)
+                }
+            }
+            .onChange(of: durable?.resolvedAnswer?.answerID) { _, id in
+                if id != nil, followsSubmittedTurn, focusRequest == nil {
+                    proxy.scrollTo(AskScrollTarget.pendingAnswer, anchor: .bottom)
+                }
+            }
+            .task(id: durable?.snapshot?.hasPendingRunIntent == true && durable?.isSending != true) {
+                showPendingRetry = false
+                guard durable?.snapshot?.hasPendingRunIntent == true, durable?.isSending != true else { return }
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled, durable?.snapshot?.hasPendingRunIntent == true else { return }
+                showPendingRetry = true
+            }
+            .onChange(of: model.photoImports.batches.last?.id) { _, id in
+                if let id { scrollPosition.scrollTo(id: AskScrollTarget.importReview(id), anchor: .top) }
+            }
+            .onChange(of: isTyping) { _, typing in
+                if typing { showsCurrentOutfit = false }
+            }
+            .safeAreaBar(edge: .bottom) { inputBar(model) }
+            .scrollEdgeEffectStyle(.hard, for: .bottom)
+            .toast($model.notice)
+            .toast($actions.notice)
+            // Resolve the destination again when the provisional row becomes the
+            // canonical turn. A nested row is a ScrollViewReader target, rather
+            // than a horizontal tile ID in the vertical ScrollPosition.
+            // Coalesce token-by-token layout changes into a calm trailing-edge
+            // scroll. The task is cancelled immediately when the user touches
+            // the timeline, so their scroll position always wins.
+            .task(id: streamScrollKey) {
+                guard streamScrollKey.followsSubmittedTurn,
+                      let runID = streamScrollKey.runID,
+                      streamScrollKey.contentLength > 0 else { return }
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled, followsSubmittedTurn,
+                      durable?.submittedTurn?.runID == runID else { return }
+                let transaction = Transaction(animation: nil)
+                withTransaction(transaction) {
+                    proxy.scrollTo(AskScrollTarget.pendingAnswer, anchor: .bottom)
+                }
+            }
+            .task(id: focusRequest) {
+                guard let focusRequest else { return }
+                if focusRequest.target == .currentOutfit { showsCurrentOutfit = true }
+                await Task.yield()
+                guard !Task.isCancelled,
+                      durable?.focusRequestNonce == focusRequest.nonce,
+                      durable?.focusedGarmentID != nil else { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                    proxy.scrollTo(focusRequest.target, anchor: .center)
+                }
             }
         }
-        .onChange(of: model.photoImports.batches.last?.id) { _, id in
-            if let id { scrollPosition.scrollTo(id: AskScrollTarget.importReview(id), anchor: .top) }
-        }
-        .onChange(of: isTyping) { _, typing in
-            if typing { showsCurrentOutfit = false }
-        }
-        .safeAreaBar(edge: .bottom) { inputBar(model) }
-        .scrollEdgeEffectStyle(.hard, for: .bottom)
-        .toast($model.notice)
-        .toast($actions.notice)
     }
 
-    private func currentDesign(_ model: AskModel) -> some View {
+    private func currentDesign(_ model: AskModel, focusedGarmentID: String?) -> some View {
         VStack(alignment: .leading, spacing: Spacing.row) {
             if model.needsOutfitUpdate || model.styling == nil {
                 VStack(alignment: .leading, spacing: Spacing.control) {
@@ -248,13 +480,21 @@ struct AskView<Tools: View>: View {
             }
             if let styling = model.styling {
                 DisclosureGroup(isExpanded: $showsCurrentOutfit) {
-                    StylingCard(model: model, styling: styling, onPacking: {
-                        isTyping = false
-                        tripSource = PackingDesignSource(
-                            conversationID: styling.conversationId,
-                            revision: model.expectedRevision ?? styling.revision
-                        )
-                    })
+                    StylingCard(
+                        model: model,
+                        styling: styling,
+                        focusedGarmentID: focusedGarmentID,
+                        onPacking: {
+                            isTyping = false
+                            tripSheet = AskTripSheetPresentation(
+                                source: PackingDesignSource(
+                                    conversationID: styling.conversationId,
+                                    revision: model.expectedRevision ?? styling.revision
+                                ),
+                                suggestedDays: model.tripDays
+                            )
+                        }
+                    )
                     .id(styling.outfit.outfitId)
                     .padding(.top, Spacing.row)
                 } label: {
@@ -340,19 +580,19 @@ struct AskView<Tools: View>: View {
 
     private func header(_ model: AskModel) -> some View {
         let title = if model.usesInspiration && model.entries.isEmpty { "从灵感开始设计" }
-        else if model.hasConversation { "接着问" }
+        else if model.hasConversation || durable?.submittedTurn != nil { "接着问" }
         else { "想问衣橱什么？" }
         return VStack(alignment: .leading, spacing: 6) {
             Text("问问").kicker()
             HStack(alignment: .bottom) {
                 Text(title)
-                    .font(model.hasConversation
+                    .font(model.hasConversation || durable?.submittedTurn != nil
                           ? .display(24, relativeTo: .title2)
                           : .display(34, weight: .black, relativeTo: .largeTitle))
                     .foregroundStyle(Color.label)
                 Spacer(minLength: 0)
             }
-            if !model.hasConversation {
+            if !model.hasConversation && durable?.submittedTurn == nil {
                 Text("只用你衣橱里真有的衣服来回答。")
                     .font(.subheadline)
                     .foregroundStyle(Color.secondaryLabel)
@@ -362,6 +602,17 @@ struct AskView<Tools: View>: View {
 
     private func showsNewConversation(_ model: AskModel) -> Bool {
         model.hasConversation || model.restorationFailure != nil
+            || !(durable?.visibleProjectedMessages.isEmpty ?? true)
+            || durable?.resolvedAnswer != nil
+            || durable?.domainCommit != nil || durable?.submittedTurn != nil
+    }
+
+    private func clearComposer() {
+        draft = ""
+        attachments = []
+        pickerItems = []
+        isTyping = false
+        followsSubmittedTurn = false
     }
 
     /// Keep conversation controls in reach even at the end of a long chat.
@@ -380,9 +631,11 @@ struct AskView<Tools: View>: View {
 
             if showsNewConversation(model) {
                 Button {
-                    draft = ""
-                    isTyping = false
-                    Task { await model.startOver() }
+                    clearComposer()
+                    Task {
+                        await durable?.detach()
+                        await model.startOver()
+                    }
                 } label: {
                     Image(systemName: "square.and.pencil")
                         .frame(width: 28, height: 28)
@@ -596,6 +849,7 @@ struct AskView<Tools: View>: View {
 
     private func canSend(_ model: AskModel) -> Bool {
         if !attachments.isEmpty { return !model.isRestoring }
+        if durable?.isDurableAskActive == true, durable?.canSubmitQuestion == false { return false }
         return model.canAsk && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -607,10 +861,145 @@ struct AskView<Tools: View>: View {
             isTyping = false
             return
         }
+        if let durable, durable.isDurableAskActive,
+           model.baseOutfit == nil, !model.usesInspiration {
+            let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 2000, durable.canSubmitQuestion, model.canAsk else { return }
+            if draft == question { draft = "" }
+            isTyping = false
+            followsSubmittedTurn = true
+            Task { await durable.sendQuestion(trimmed) }
+            return
+        }
         guard model.ask(question) else { return }
         if draft == question { draft = "" }
         isTyping = false
     }
+
+    @ViewBuilder
+    private func durableStatusArea(_ durable: DurableAskController) -> some View {
+        let feedback = AskAssistantFeedback(
+            runs: durable.runs,
+            requestedRunID: durable.submittedTurn?.runID,
+            awaitingRequestedRun: durable.hasUnsettledSubmission && durable.submittedRun == nil,
+            commitStatus: durable.domainCommit?.status,
+            commitBelongsToPreviousTurn: durable.submittedTurnAwaitingProjection,
+            interruptedRunIDs: durable.snapshot?.interruptedRunIds ?? [],
+            cancellingRunIDs: durable.cancellingRunIDs,
+            hasPendingConfirmation: durable.activeInterruptedRun != nil
+        )
+
+        VStack(alignment: .leading, spacing: Spacing.tight) {
+            AskAssistantFeedbackRow(feedback: feedback, onCancel: { runID in
+                Task { await durable.cancelRun(runID) }
+            })
+            DurableConnectionBanner(
+                state: durable.connectionState,
+                hasPendingIntent: showPendingRetry && durable.snapshot?.hasPendingRunIntent == true,
+                onRetryPending: { Task { await durable.retryPendingSubmission() } }
+            )
+            if let error = durable.actionError, !error.isEmpty {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(Color.danger)
+            }
+            if let interrupted = durable.activeInterruptedRun, interrupted.runId == dismissedInterruptRunID {
+                Button("继续确认", systemImage: "exclamationmark.bubble") {
+                    dismissedInterruptRunID = nil
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("ask.durable.reopenInterrupt")
+            }
+        }
+    }
+
+    /// The submitted question stays visible immediately, then the authoritative
+    /// canonical turn takes over. Previous-turn content is never copied into a
+    /// new pending answer while the server is working.
+    @ViewBuilder
+    private func durablePendingAnswerArea(
+        _ durable: DurableAskController, presentation: AskGarmentPresentation
+    ) -> some View {
+        let awaitingNew = durable.submittedTurnAwaitingProjection
+        let canonicalVisible = presentation.answerEntryID != nil && !awaitingNew
+        let resolved = durable.resolvedAnswer.flatMap { answer in
+            !awaitingNew && (durable.confirmedAnswerID == nil || answer.answerID == durable.confirmedAnswerID) ? answer : nil
+        }
+        let question = durable.submittedTurn?.question ?? resolved?.question
+        let messages = durable.currentTurnProjectedMessages.filter { message in
+            message.role != "user" || question == nil
+        }
+        let pendingGarments = awaitingNew ? [] : presentation.pendingGarments
+
+        if !canonicalVisible,
+           question != nil || resolved != nil || durable.isResolvingAnswer || durable.answerResolutionError != nil
+                || !messages.isEmpty || !pendingGarments.isEmpty {
+            VStack(alignment: .leading, spacing: Spacing.row) {
+                Divider().overlay(Color.separator)
+                if let question, !question.isEmpty {
+                    Text(question)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Color.label)
+                        .accessibilityIdentifier("ask.pendingQuestion")
+                }
+                if let resolved {
+                    let composition = AskAnswerComposition(
+                        text: resolved.text,
+                        weatherContexts: resolved.weatherContexts,
+                        styling: resolved.styling,
+                        garments: pendingGarments,
+                        tripIntent: resolved.tripIntent
+                    )
+                    AskAnswerComponentsView(
+                        composition: composition,
+                        focusedGarmentID: durable.focusedGarmentID,
+                        isDurableAnswer: true,
+                        garmentRowTarget: .pendingGarments,
+                        onTrip: { days in
+                            let source = resolved.styling.map {
+                                PackingDesignSource(conversationID: $0.conversationId, revision: $0.revision)
+                            }
+                            tripSheet = AskTripSheetPresentation(source: source, suggestedDays: days)
+                        }
+                    )
+                } else {
+                    ForEach(messages) { msg in
+                        Text(msg.content)
+                            .font(msg.role == "user" ? .body.weight(.semibold) : .body)
+                            .foregroundStyle(msg.role == "user" ? Color.label : Color.secondaryLabel)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                    }
+                    if !pendingGarments.isEmpty {
+                        AskGarmentRow(
+                            garments: pendingGarments,
+                            focusedGarmentID: durable.focusedGarmentID,
+                            isDurableAnswer: true
+                        )
+                        .id(AskScrollTarget.pendingGarments)
+                    }
+                    if !awaitingNew && durable.isResolvingAnswer && messages.isEmpty {
+                        Text("正在取回回答…")
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondaryLabel)
+                            .accessibilityIdentifier("ask.durable.resolvingAnswer")
+                    } else if !awaitingNew, let resolutionError = durable.answerResolutionError {
+                        VStack(alignment: .leading, spacing: Spacing.tight) {
+                            Text(resolutionError)
+                                .font(.footnote)
+                                .foregroundStyle(Color.secondaryLabel)
+                            Button("重新读取回答") { durable.retryResolveConfirmedAnswer() }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Color.accent)
+                                .accessibilityIdentifier("ask.durable.retryResolveAnswer")
+                        }
+                    }
+                }
+            }
+            .id(AskScrollTarget.pendingAnswer)
+        }
+    }
+
 }
 
 extension AskView where Tools == EmptyView {
@@ -634,6 +1023,7 @@ private struct AskHistorySheet: View {
     }
 
     let model: AskModel
+    let onSelect: (Wire.AskHistoryItem) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var request = SearchRequest()
     @State private var phase = Phase.loading
@@ -686,7 +1076,7 @@ private struct AskHistorySheet: View {
     private func historyRow(_ item: Wire.AskHistoryItem) -> some View {
         Button {
             dismiss()
-            Task { await model.reopen(item) }
+            onSelect(item)
         } label: {
             HStack(alignment: .top, spacing: Spacing.row) {
                 VStack(alignment: .leading, spacing: Spacing.tight) {
@@ -726,6 +1116,11 @@ private struct AskHistorySheet: View {
     }
 }
 
+private struct AskLoadKey: Equatable {
+    let stylingChange: UUID
+    let accountDataGeneration: UUID
+}
+
 private struct AskPackingRoute: Hashable {
     let listID: String
 }
@@ -733,6 +1128,12 @@ private struct AskPackingRoute: Hashable {
 private struct AskAttachment: Identifiable {
     let id = UUID()
     let image: UIImage
+}
+
+private struct AskTripSheetPresentation: Identifiable {
+    let id = UUID()
+    let source: PackingDesignSource?
+    let suggestedDays: Int?
 }
 
 private struct AskShoppingPresentation: Identifiable {
@@ -748,6 +1149,40 @@ private enum AskScrollTarget: Hashable, Sendable {
     case packingList(String)
     case purchase(String)
     case importReview(UUID)
+    case answerGarments(UUID)
+    case pendingGarments
+    case pendingAnswer
+    case assistantFeedback
+}
+
+private struct AskFocusScrollRequest: Equatable {
+    let nonce: UUID
+    let target: AskScrollTarget
+}
+
+/// A stable, cheap key for debouncing streamed answer growth. Content itself
+/// is deliberately not retained in view identity; only the last delta length
+/// matters for deciding when to follow the live answer.
+struct AskStreamScrollKey: Equatable {
+    let runID: String?
+    let messageID: String?
+    let contentLength: Int
+    let followsSubmittedTurn: Bool
+}
+
+struct AskGarmentFocusKey: Equatable {
+    let itemID: String?
+    let garmentIDs: [String]
+}
+
+private extension AskGarmentPresentation.Destination {
+    var scrollTarget: AskScrollTarget {
+        switch self {
+        case let .answer(id): .answerGarments(id)
+        case .pending: .pendingGarments
+        case .currentOutfit: .currentOutfit
+        }
+    }
 }
 
 private enum AskTimelineItem: Identifiable {
@@ -796,6 +1231,7 @@ private struct StylingSwapTarget: Identifiable {
 private struct StylingCard: View {
     let model: AskModel
     let styling: Wire.StylingResponse
+    var focusedGarmentID: String? = nil
     let onPacking: () -> Void
     @State private var swapTarget: StylingSwapTarget?
     @State private var showPieces = false
@@ -942,14 +1378,15 @@ private struct StylingCard: View {
         VStack(spacing: 0) {
             ForEach(actions.boardItems(for: outfit)) { item in
                 let locked = model.lockedItemIDs.contains(item.itemID)
+                let isFocused = focusedGarmentID == item.itemID
                 HStack(spacing: Spacing.control) {
                     Text(Garment.category(item.role))
                         .font(.caption)
-                        .foregroundStyle(Color.tertiaryLabel)
+                        .foregroundStyle(isFocused ? Color.accent : Color.tertiaryLabel)
                         .frame(width: 48, alignment: .leading)
                     Text(item.name)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.label)
+                        .font(isFocused ? .subheadline.weight(.semibold) : .subheadline)
+                        .foregroundStyle(isFocused ? Color.accent : Color.label)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Menu {
                         Button("换一件", systemImage: "arrow.triangle.2.circlepath") { openReplacement(item) }
@@ -1075,10 +1512,256 @@ private struct DesignConditions: View {
     }
 }
 
+
+/// The same native garment component is used by pending and canonical turns.
+/// Horizontal reveal is local to this row; vertical positioning is handled
+/// by the owning Ask page. Historical occurrences have no active focus.
+private struct AskGarmentRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let garments: [AskGarment]
+    let focusedGarmentID: String?
+    let isDurableAnswer: Bool
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(alignment: .top, spacing: Spacing.control) {
+                    ForEach(garments) { garment in
+                        garmentTile(garment).id(garment.id)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            .contentMargins(.horizontal, Spacing.screen, for: .scrollContent)
+            .padding(.horizontal, -Spacing.screen)
+            // Focus may arrive before wardrobe hydration. Re-key on both the
+            // requested ID and the resolved row contents so late-arriving cards
+            // are still revealed instead of silently missing the scroll.
+            .task(id: AskGarmentFocusKey(itemID: focusedGarmentID, garmentIDs: garments.map(\.id))) {
+                guard let itemID = focusedGarmentID,
+                      garments.contains(where: { $0.id == itemID }) else { return }
+                await Task.yield()
+                guard !Task.isCancelled, focusedGarmentID == itemID else { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    proxy.scrollTo(itemID, anchor: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func garmentTile(_ garment: AskGarment) -> some View {
+        let isFocused = focusedGarmentID == garment.id
+        let identifier = isDurableAnswer ? "ask.durable.garment.\(garment.id)" : "ask.garment.\(garment.id)"
+        let tile = VStack(alignment: .leading, spacing: 6) {
+            GarmentImage(url: garment.imageURL)
+                .frame(width: 104, height: 130)
+                .background(Color.elevatedBackground, in: .rect(cornerRadius: Radius.tile))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.tile)
+                        .strokeBorder(isFocused ? Color.accent : Color.separator, lineWidth: isFocused ? 2 : 1)
+                )
+            Text(garment.name)
+                .font(.caption)
+                .foregroundStyle(isFocused ? Color.accent : Color.secondaryLabel)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(width: 104, alignment: .leading)
+        }
+        if garment.isInWardrobe {
+            NavigationLink(value: garment.id) { tile }
+                .buttonStyle(.plain)
+                .accessibilityLabel(garment.name)
+                .accessibilityIdentifier(identifier)
+                .accessibilityValue(isFocused ? Text("已聚焦") : Text(""))
+        } else {
+            tile
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(garment.name)
+                .accessibilityIdentifier(identifier)
+                .accessibilityValue(isFocused ? Text("已聚焦") : Text(""))
+        }
+    }
+}
+
+private struct AskAnswerComponentsView: View {
+    let composition: AskAnswerComposition
+    let focusedGarmentID: String?
+    let isDurableAnswer: Bool
+    let garmentRowTarget: AskScrollTarget?
+    let onTrip: (Int?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.row) {
+            ForEach(composition.components) { component in
+                switch component {
+                case let .weather(weather):
+                    AskWeatherComponent(weather: weather)
+                case let .narrative(text):
+                    Text(text)
+                        .font(.body)
+                        .foregroundStyle(Color.secondaryLabel)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("ask.answer")
+                case let .styling(styling, needsOutfitUpdate):
+                    NavigationLink(value: styling) {
+                        AskStylingComponent(styling: styling, needsOutfitUpdate: needsOutfitUpdate)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("ask.stylingRevision.\(styling.revision)")
+                case let .garments(garments):
+                    if let garmentRowTarget {
+                        AskGarmentRow(
+                            garments: garments, focusedGarmentID: focusedGarmentID, isDurableAnswer: isDurableAnswer
+                        )
+                        .id(garmentRowTarget)
+                    } else {
+                        AskGarmentRow(
+                            garments: garments, focusedGarmentID: focusedGarmentID, isDurableAnswer: isDurableAnswer
+                        )
+                    }
+                case let .trip(intent):
+                    AskTripComponent(intent: intent) {
+                        onTrip(intent.durationDays)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct AskWeatherComponent: View {
+    let weather: Wire.AskWeatherContext
+
+    private var dateLabel: String {
+        // OpenAPI format: date is a calendar value, not a timestamp.
+        let parts = weather.date.split(separator: "-")
+        guard parts.count == 3, let month = Int(parts[1]), let day = Int(parts[2]) else {
+            return weather.date
+        }
+        return "\(month)月\(day)日"
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: Spacing.control) {
+            Image(systemName: "cloud")
+                .font(.system(size: 28, weight: .regular))
+                .foregroundStyle(Color.secondaryLabel)
+                .frame(width: 40, height: 44)
+            VStack(alignment: .leading, spacing: Spacing.tight) {
+                Text(weather.locationName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.label)
+                Text("\(dateLabel) · 天气参考")
+                    .font(.caption)
+                    .foregroundStyle(Color.tertiaryLabel)
+                Text(weather.condition)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.secondaryLabel)
+            }
+            Spacer(minLength: Spacing.tight)
+            VStack(alignment: .trailing, spacing: Spacing.tight) {
+                Text("\(Int(weather.temperatureC.rounded()))°")
+                    .font(.display(28, relativeTo: .title2))
+                    .foregroundStyle(Color.label)
+                    .monospacedDigit()
+                Text("降雨概率 \(Int((weather.rainProbability * 100).rounded()))%")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondaryLabel)
+                    .monospacedDigit()
+                if let feelsLike = weather.feelsLikeC {
+                    Text("体感 \(Int(feelsLike.rounded()))°")
+                        .font(.caption)
+                        .foregroundStyle(Color.tertiaryLabel)
+                        .monospacedDigit()
+                }
+            }
+        }
+        .padding(Spacing.row)
+        .background(Color.fill, in: .rect(cornerRadius: Radius.tile))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("ask.component.weather")
+    }
+}
+
+private struct AskStylingComponent: View {
+    let styling: Wire.StylingResponse
+    let needsOutfitUpdate: Bool
+
+    var body: some View {
+        HStack(spacing: Spacing.control) {
+            Image(systemName: "tshirt")
+                .font(.title3)
+                .foregroundStyle(Color.secondaryLabel)
+                .frame(width: 36, height: 40)
+            VStack(alignment: .leading, spacing: Spacing.tight) {
+                Text(needsOutfitUpdate ? "上一套搭配" : "搭配方案")
+                    .font(.caption)
+                    .foregroundStyle(Color.tertiaryLabel)
+                Text(styling.outfit.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.label)
+                    .lineLimit(1)
+                Text("第\(styling.revision)版 · \(styling.outfit.items.count) 件单品")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondaryLabel)
+            }
+            Spacer(minLength: Spacing.tight)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.tertiaryLabel)
+        }
+        .padding(Spacing.row)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.fill, in: .rect(cornerRadius: Radius.tile))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct AskTripComponent: View {
+    let intent: Wire.AskTripIntent
+    let onCreate: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.control) {
+            HStack(spacing: Spacing.tight) {
+                Image(systemName: "suitcase.rolling")
+                    .foregroundStyle(Color.secondaryLabel)
+                Text("行程打包")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.label)
+                Spacer()
+                if let days = intent.durationDays {
+                    Text("\(days) 天")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondaryLabel)
+                }
+            }
+            Text("已识别出行需求，可以按行程整理需要带的衣物。")
+                .font(.subheadline)
+                .foregroundStyle(Color.secondaryLabel)
+            Button("创建行李清单", systemImage: "plus") {
+                onCreate()
+            }
+            .buttonStyle(.glass)
+            .accessibilityIdentifier("ask.trip.createPackingList")
+        }
+        .padding(Spacing.row)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.fill, in: .rect(cornerRadius: Radius.tile))
+        .accessibilityIdentifier("ask.component.trip")
+    }
+}
+
 /// One question and what came back.
 private struct AskEntryView: View {
     let entry: AskModel.Entry
     let model: AskModel
+    let garments: [AskGarment]
+    var isDurableAnswer = false
+    var focusedGarmentID: String? = nil
+    var onTrip: (Int?) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.row) {
@@ -1094,32 +1777,27 @@ private struct AskEntryView: View {
                         .font(.subheadline)
                         .foregroundStyle(Color.secondaryLabel)
                 }
-            case let .answered(_, text, garments):
-                Text(text)
-                    .font(.body)
-                    .foregroundStyle(Color.secondaryLabel)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
+            case let .answered(_, text, _):
                 if entry.needsOutfitUpdate {
                     Text("本次已记下新条件，还没有生成新搭配。")
                         .font(.footnote)
                         .foregroundStyle(Color.secondaryLabel)
                 }
-                if let styling = entry.styling {
-                    NavigationLink(value: styling) {
-                        Label(
-                            entry.needsOutfitUpdate ? "查看上一套（第\(styling.revision)版）" : "查看第\(styling.revision)版搭配",
-                            systemImage: "square.stack"
-                        )
-                            .font(.subheadline)
-                            .frame(minHeight: 44)
-                            .contentShape(.rect)
-                    }
-                    .accessibilityIdentifier("ask.stylingRevision.\(styling.revision)")
-                    if styling.outfit.outfitId != model.styling?.outfit.outfitId, !garments.isEmpty {
-                        garmentRow(garments)
-                    }
-                } else if !garments.isEmpty { garmentRow(garments) }
+                let composition = AskAnswerComposition(
+                    text: text,
+                    weatherContexts: entry.weatherContexts,
+                    styling: entry.styling,
+                    needsOutfitUpdate: entry.needsOutfitUpdate,
+                    garments: garments,
+                    tripIntent: entry.tripIntent
+                )
+                AskAnswerComponentsView(
+                    composition: composition,
+                    focusedGarmentID: focusedGarmentID,
+                    isDurableAnswer: isDurableAnswer,
+                    garmentRowTarget: .answerGarments(entry.id),
+                    onTrip: onTrip
+                )
                 if model.canGiveFeedback(entry) { feedback }
             case .unavailable:
                 note("问问暂时还答不了，可以稍后重试。")
@@ -1149,40 +1827,6 @@ private struct AskEntryView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Spacing.row)
             .background(Color.fill, in: .rect(cornerRadius: Radius.tile))
-    }
-
-    private func garmentRow(_ garments: [AskGarment]) -> some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: Spacing.control) {
-                ForEach(garments) { garment in
-                    if garment.isInWardrobe {
-                        NavigationLink(value: garment.id) { tile(garment) }
-                            .buttonStyle(.plain)
-                    } else {
-                        tile(garment)
-                    }
-                }
-            }
-        }
-        .scrollIndicators(.hidden)
-        // Bleed to the screen edge so the row scrolls under the page margin.
-        .contentMargins(.horizontal, Spacing.screen, for: .scrollContent)
-        .padding(.horizontal, -Spacing.screen)
-    }
-
-    private func tile(_ garment: AskGarment) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            GarmentImage(url: garment.imageURL)
-                .frame(width: 104, height: 130)
-                .background(Color.elevatedBackground, in: .rect(cornerRadius: Radius.tile))
-                .overlay(RoundedRectangle(cornerRadius: Radius.tile).strokeBorder(Color.separator))
-            Text(garment.name)
-                .font(.caption)
-                .foregroundStyle(Color.secondaryLabel)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .frame(width: 104, alignment: .leading)
-        }
     }
 
     private var feedback: some View {

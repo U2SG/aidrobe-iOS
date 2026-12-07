@@ -438,3 +438,655 @@ final class WalkthroughTests: XCTestCase {
     }
 }
 
+
+/// Opt-in visual walkthrough against the app's configured development stack.
+/// Each checkpoint contains both pixels and the native accessibility hierarchy.
+@MainActor
+final class RealDataSimulatorUITests: XCTestCase {
+    private var app = XCUIApplication()
+    private var input: XCUIElement { app.descendants(matching: .any)["ask.message"].firstMatch }
+    private var send: XCUIElement { app.buttons["ask.send"] }
+
+    private func launch() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AIDROBE_REAL_UI"] == "1")
+        continueAfterFailure = false
+        app.launchArguments = ["-aidrobe.display.appearance", "light"]
+        app.launch()
+        let entry = app.buttons["开发版本：以测试账号进入"]
+        if entry.waitForExistence(timeout: 2) {
+            try shot("A00-welcome")
+            entry.tap()
+            for (index, title) in ["跳过", "跳过", "直接进入"].enumerated() {
+                let next = app.buttons[title]
+                XCTAssertTrue(next.waitForExistence(timeout: 8))
+                try shot("A00-onboarding-\(index + 1)")
+                next.tap()
+            }
+        }
+        XCTAssertTrue(app.tabBars.buttons["问问"].waitForExistence(timeout: 10))
+    }
+
+    private func shot(_ name: String) throws {
+        Thread.sleep(forTimeInterval: 0.65) // Allow native navigation and keyboard transitions to finish.
+        let screenshot = XCUIScreen.main.screenshot()
+        let photo = XCTAttachment(screenshot: screenshot)
+        photo.name = name
+        photo.lifetime = .keepAlways
+        add(photo)
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = name + "-hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        if let path = ProcessInfo.processInfo.environment["WALKTHROUGH_DIR"] {
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try screenshot.pngRepresentation.write(to: directory.appending(path: name + ".png"))
+        }
+    }
+
+    private func tab(_ label: String) {
+        let item = app.tabBars.buttons[label]
+        XCTAssertTrue(item.waitForExistence(timeout: 10))
+        item.tap()
+    }
+
+    private func findButton(_ fragment: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", fragment)).firstMatch
+    }
+
+    private func show(_ item: XCUIElement) {
+        for _ in 0..<7 {
+            if item.exists && item.isHittable { return }
+            app.swipeUp()
+        }
+        XCTAssertTrue(item.exists && item.isHittable)
+    }
+
+    private func privacyDialog() {
+        tab("我的")
+        let privacy = app.buttons["数据与隐私"]
+        show(privacy)
+        privacy.tap()
+        let clear = findButton("清空衣橱和记录")
+        show(clear)
+        clear.tap()
+        XCTAssertTrue(app.buttons["全部清空"].waitForExistence(timeout: 5))
+    }
+
+    func testANavigationAndHistory() throws {
+        try launch()
+        tab("今日")
+        Thread.sleep(forTimeInterval: 2)
+        try shot("A01-today")
+        if app.staticTexts["1 / 3"].exists {
+            for index in 2...3 {
+                app.buttons["换一套"].tap()
+                XCTAssertTrue(app.staticTexts["\(index) / 3"].waitForExistence(timeout: 6))
+                try shot("A01-variant-\(index)")
+            }
+        }
+        app.swipeUp()
+        try shot("A02-today-scroll")
+        tab("衣橱")
+        Thread.sleep(forTimeInterval: 2)
+        try shot("A03-wardrobe")
+        // In the two-column catalogue only the garment links are image-sized tiles.
+        if let tile = app.scrollViews.buttons.allElementsBoundByIndex.first(where: {
+            $0.isHittable && $0.frame.height > 105 && $0.frame.width < app.frame.width * 0.7
+        }) {
+            tile.tap()
+            try shot("A04-garment-detail")
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+        startConversation()
+        try shot("A05-ask")
+        input.tap()
+        input.typeText("看看今天的穿搭")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 6))
+        XCTAssertLessThanOrEqual(input.frame.maxY, app.keyboards.firstMatch.frame.minY + 2)
+        try shot("A06-keyboard")
+        app.buttons["ask.history"].tap()
+        XCTAssertTrue(app.navigationBars["之前问过"].waitForExistence(timeout: 8))
+        Thread.sleep(forTimeInterval: 1)
+        try shot("A07-history")
+        var historyRows = app.scrollViews.buttons
+        if let match = ProcessInfo.processInfo.environment["AIDROBE_UI_HISTORY_MATCH"] {
+            historyRows = historyRows.matching(NSPredicate(format: "label CONTAINS %@", match))
+        }
+        let row = historyRows.allElementsBoundByIndex.first {
+            $0.isHittable && $0.frame.height >= 38 && $0.frame.width > app.frame.width * 0.6 && $0.label != "重新读取"
+        }
+        try XCTUnwrap(row).tap()
+        XCTAssertTrue(app.buttons["新对话"].waitForExistence(timeout: 10))
+        XCTAssertNotEqual(input.value as? String, "看看今天的穿搭")
+        try shot("A08-history-reopened")
+        let outfit = app.buttons["ask.showCurrentOutfit"]
+        if outfit.exists && outfit.label.contains("当前这一套") {
+            outfit.tap()
+            try shot("A08b-recommended-outfit")
+        }
+        tab("我的")
+        try shot("A09-profile")
+        privacyDialog()
+        try shot("A10-clear-preview")
+        // iOS 27 presents this as a popover. Tapping the dimmed page dismisses it.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.65)).tap()
+        XCTAssertTrue(app.buttons["全部清空"].waitForNonExistence(timeout: 4))
+    }
+
+    private func startConversation() {
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 12))
+        let fresh = app.buttons["新对话"].firstMatch
+        if fresh.exists && fresh.isEnabled { fresh.tap() }
+    }
+
+    private func ask(_ message: String) {
+        input.tap()
+        input.typeText(message)
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 6))
+    }
+
+    // Captures terminal, error and timeout surfaces equally. The acceptance report
+    // classifies the outcome using the retained screenshots and stack observations.
+    private func observeResponse(_ prefix: String) throws {
+        try shot(prefix + "-sent")
+        let idle = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND enabled == true"),
+            object: app.buttons["新对话"].firstMatch
+        )
+        let result = XCTWaiter.wait(for: [idle], timeout: 100)
+        try shot(prefix + "-observed")
+        XCTAssertEqual(result, .completed, "The submitted turn did not settle")
+    }
+
+    func testBAskAndFollowup() throws {
+        try launch()
+        startConversation()
+        try shot("B01-new-conversation")
+        ask("周末去公园散步，想穿得舒服一点。请从我的衣橱里选一套，告诉我为什么这样搭。")
+        try observeResponse("B02-first")
+        input.tap()
+        input.typeText("如果傍晚起风，衣橱里有哪件外套可以加上？")
+        try shot("B03-followup-input")
+        if send.isEnabled {
+            send.tap()
+            try observeResponse("B04-followup")
+        } else {
+            try shot("B04-followup-disabled")
+        }
+        app.swipeUp()
+        try shot("B05-conversation-scroll")
+    }
+
+    func testFLifecycle() throws {
+        try launch()
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 12))
+        Thread.sleep(forTimeInterval: 2)
+        let body = app.scrollViews.staticTexts.allElementsBoundByIndex
+            .filter { $0.isHittable }.map(\.label).filter { !$0.isEmpty }
+        try shot("F01-before-background")
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 6))
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        XCTAssertTrue(input.waitForExistence(timeout: 8))
+        try shot("F02-after-foreground")
+        let visible = app.scrollViews.staticTexts.allElementsBoundByIndex.filter { $0.isHittable }.map(\.label)
+        XCTAssertFalse(body.isEmpty)
+        XCTAssertEqual(body, visible, "Visible Ask content changed on foreground")
+    }
+
+    func testEAccountClearAndSignOut() async throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DISPOSABLE_UI"] == "1")
+        let expected = try XCTUnwrap(env["AIDROBE_DISPOSABLE_USER_ID"].flatMap(UUID.init(uuidString:)))
+        let defaultUser = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
+        guard expected != defaultUser else { return XCTFail("The default account may only preview the confirmation") }
+        try launch() // XCTest installs the selected build on first launch.
+        // This is the app actually installed on the same Simulator as the test runner.
+        let runner = Bundle.main.bundleURL
+        let bundleApps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let fm = FileManager.default
+        let directories = try fm.contentsOfDirectory(at: bundleApps, includingPropertiesForKeys: nil)
+        let installed = try XCTUnwrap(directories.lazy.compactMap {
+            NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+        }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        guard installed["AIDROBE_APP_ENV"] as? String == "development",
+              (installed["AIDROBE_DEV_USER_ID"] as? String).flatMap(UUID.init(uuidString:)) == expected else {
+            return XCTFail("Installed development build does not match this disposable account")
+        }
+        startConversation()
+        let oldMessage = "今天在家工作，帮我从现有衣橱挑件舒适的上衣。"
+        ask(oldMessage)
+        try observeResponse("E01-before-clear")
+        XCTAssertTrue(app.staticTexts[oldMessage].exists)
+        // Verify the live account owns the just-created record before using its destructive control.
+        let base = try XCTUnwrap((installed["AIDROBE_API_BASE_URL"] as? String).flatMap(URL.init(string:)))
+        guard ["localhost", "127.0.0.1"].contains(base.host) else {
+            return XCTFail("Expected the local development stack")
+        }
+        var history = URLRequest(url: base.appending(path: "v1/ask/history"))
+        history.setValue(expected.uuidString.lowercased(), forHTTPHeaderField: "X-User-Id")
+        let (historyData, response) = try await URLSession.shared.data(for: history)
+        let payload = try JSONSerialization.jsonObject(with: historyData)
+        let rows = (payload as? [[String: Any]]) ?? ((payload as? [String: Any])?["data"] as? [[String: Any]])
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              rows?.contains(where: { $0["question"] as? String == oldMessage }) == true else {
+            return XCTFail("No persisted pre-clear question on this disposable account")
+        }
+        privacyDialog()
+        try shot("E02-clear-confirmation")
+        app.buttons["全部清空"].tap()
+        XCTAssertTrue(app.staticTexts["已清空"].waitForExistence(timeout: 10))
+        try shot("E03-clear-result")
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        try shot("E04-ask-after-clear")
+        XCTAssertFalse(app.staticTexts[oldMessage].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["ask.durable.recommendedGarments"].firstMatch.exists)
+        tab("我的")
+        if app.buttons["导出我的数据"].exists { app.navigationBars.buttons.firstMatch.tap() }
+        let signOut = app.buttons["退出登录"]
+        show(signOut)
+        signOut.tap()
+        XCTAssertTrue(app.buttons["开发版本：以测试账号进入"].waitForExistence(timeout: 8))
+        try shot("E05-signed-out")
+        XCTAssertFalse(app.tabBars.firstMatch.exists)
+        app.buttons["开发版本：以测试账号进入"].tap()
+        for title in ["跳过", "跳过", "直接进入"] { app.buttons[title].tap() }
+        tab("问问")
+        XCTAssertTrue(app.buttons["周五面试穿什么"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts[oldMessage].exists)
+        try shot("E06-after-reentry")
+    }
+
+    /// Opt-in live isolated Durable Agent OS v2.1 preflight UI run:
+    /// verifies Info.plist isolation (port 18081 + disposable UUID), opens Ask,
+    /// sends ONE real Qwen Ask Run through the product UI, captures live Activity /
+    /// Domain Commit / projected response, and exercises Home -> foreground reconnect.
+    func testGDurableLiveSingleAskAndReconnect() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DURABLE_LIVE_UI"] == "1")
+        continueAfterFailure = true
+
+        app.launchArguments = ["-aidrobe.display.appearance", "light"]
+        app.launch()
+
+        // Verify the installed app bundle on this Simulator points strictly to 127.0.0.1:18081
+        // and the disposable test user (never 18080 or the default 29-item account).
+        let runner = Bundle.main.bundleURL
+        let bundleApps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let directories = try FileManager.default.contentsOfDirectory(at: bundleApps, includingPropertiesForKeys: nil)
+        let installed = try XCTUnwrap(directories.lazy.compactMap {
+            NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+        }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        let apiURL = try XCTUnwrap(installed["AIDROBE_API_BASE_URL"] as? String)
+        XCTAssertTrue(apiURL == "http://127.0.0.1:18081" || apiURL == "http://localhost:18081", "Unexpected API URL: \(apiURL)")
+        XCTAssertFalse(apiURL.contains("18080"), "Must not target legacy port 18080")
+        let devUser = try XCTUnwrap(installed["AIDROBE_DEV_USER_ID"] as? String)
+        XCTAssertEqual(devUser.lowercased(), "d3a7b8c1-4e92-4f6b-8d31-7a2c9e5f1048")
+        XCTAssertNotEqual(devUser.lowercased(), "00000000-0000-4000-8000-000000000001")
+
+        let entry = app.buttons["开发版本：以测试账号进入"]
+        if entry.waitForExistence(timeout: 3) {
+            try shot("01-welcome")
+            entry.tap()
+            for (index, title) in ["跳过", "跳过", "直接进入"].enumerated() {
+                let next = app.buttons[title]
+                if next.waitForExistence(timeout: 8) {
+                    try shot("01b-onboarding-\(index + 1)")
+                    next.tap()
+                }
+            }
+        }
+        XCTAssertTrue(app.tabBars.buttons["问问"].waitForExistence(timeout: 15))
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 15))
+        Thread.sleep(forTimeInterval: 2.5) // Allow capabilities probe + initial load to settle.
+        let freshConversation = app.buttons["新对话"].firstMatch
+        if freshConversation.exists && freshConversation.isEnabled {
+            freshConversation.tap()
+            Thread.sleep(forTimeInterval: 0.8)
+        }
+        try shot("02-ask-opening")
+
+        // Send exactly ONE concise question to respect the isolated backend daily token cap.
+        let question = "你好，请简单介绍一下你能怎样帮助我管理衣橱，不需要推荐具体穿搭。（iOS Durable 复验）"
+        input.tap()
+        input.typeText(question)
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        try shot("03-ask-sent")
+
+        // Capture mid-flight activity/progress shortly after submit.
+        Thread.sleep(forTimeInterval: 2.0)
+        try shot("04-ask-in-progress")
+
+        // Wait for both the Durable Run terminal state AND the canonical saved answer.
+        // A generic commit acknowledgement is metadata, never a completed user-facing answer.
+        let deadline = Date().addingTimeInterval(90)
+        var settled = false
+        let latestAnswer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        while Date() < deadline {
+            let hasDomainConfirmed = app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch.exists
+            let answerText = latestAnswer.exists ? latestAnswer.label.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let hasCanonicalAnswer = !answerText.isEmpty && answerText != "已保存这条回答。"
+            if hasDomainConfirmed && hasCanonicalAnswer
+                && app.staticTexts["已保存"].exists {
+                settled = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 1.0)
+        }
+        XCTAssertTrue(settled, "Durable Run must render the canonical saved answer, not only the generic commit acknowledgement")
+        XCTAssertTrue(latestAnswer.exists)
+        XCTAssertNotEqual(latestAnswer.label, "已保存这条回答。")
+        Thread.sleep(forTimeInterval: 1.5)
+        try shot("05-ask-settled")
+        app.swipeUp()
+        try shot("06-ask-settled-scroll")
+
+        // Exercise real iOS background -> foreground reconnect on the live Durable Thread.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+        Thread.sleep(forTimeInterval: 3.0)
+        app.activate()
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        Thread.sleep(forTimeInterval: 3.0)
+        try shot("07-after-foreground-reconnect")
+        XCTAssertTrue(latestAnswer.exists)
+        XCTAssertNotEqual(latestAnswer.label, "已保存这条回答。")
+
+        // Detach into a new conversation, then reopen the just-completed Ask from history.
+        // This forces the client to restore the persisted business-conversation -> Durable
+        // Thread binding created by THIS run, rather than reusing the active Thread by accident.
+        let savedAnswerText = latestAnswer.label
+        let newConversation = app.buttons["新对话"].firstMatch
+        XCTAssertTrue(newConversation.waitForExistence(timeout: 10))
+        newConversation.tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        app.buttons["ask.history"].tap()
+        XCTAssertTrue(app.navigationBars["之前问过"].waitForExistence(timeout: 10))
+        let historicalRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", question)).firstMatch
+        XCTAssertTrue(historicalRow.waitForExistence(timeout: 20), "Expected this Durable-backed Ask record in history")
+        try shot("08-history")
+        historicalRow.tap()
+        let reopenedAnswer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        XCTAssertTrue(reopenedAnswer.waitForExistence(timeout: 20), "History reopen must restore the canonical answer")
+        XCTAssertEqual(reopenedAnswer.label, savedAnswerText, "History must reopen the same saved answer")
+        XCTAssertTrue(app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch.exists)
+        try shot("09-history-reopened")
+    }
+
+    /// Reuses a previously completed real-Qwen multi-garment answer so horizontal
+    /// scrolling can be verified without another provider call or Run admission.
+    func testJDurableRestoredMultiGarmentConversationCanScrollBothDirections() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AIDROBE_DURABLE_HISTORY_UI"] == "1")
+        continueAfterFailure = false
+        app.launchArguments = ["-aidrobe.display.appearance", "light"]
+        app.launch()
+
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil).lazy.compactMap {
+            NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+        }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        guard installed["AIDROBE_APP_ENV"] as? String == "development",
+              installed["AIDROBE_API_BASE_URL"] as? String == "http://127.0.0.1:18081",
+              (installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased() == "d3a7b8c1-4e92-4f6b-8d31-7a2c9e5f1048"
+        else { return XCTFail("Refusing to run outside the isolated disposable account") }
+
+        let entry = app.buttons["开发版本：以测试账号进入"]
+        if entry.waitForExistence(timeout: 3) {
+            entry.tap()
+            for title in ["跳过", "跳过", "直接进入"] {
+                let next = app.buttons[title]
+                if next.waitForExistence(timeout: 8) { next.tap() }
+            }
+        }
+        tab("问问")
+        // The completed C41F5A conversation is the current bookmarked Ask thread.
+        // Ask history intentionally omits the currently open conversation, so
+        // validate the restored canonical turn directly rather than selecting a
+        // duplicate history row for the same active conversation.
+        let marker = "简洁助手复验 multi light C41F5A"
+        let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", marker)).firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 20), "The previously completed real-Qwen turn should restore from its current conversation bookmark")
+        let answer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 20))
+        XCTAssertTrue(answer.label.contains("四件上装各有分工"))
+        XCTAssertTrue(app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch.waitForExistence(timeout: 15))
+        try shot("J01-restored-multi-conversation")
+
+        let expectedItems: [String: String] = [
+            "14dd85ca-3304-4b61-b111-de83b1ad95df": "多卡复验黑色长袖衫",
+            "d716fa99-a04a-4b2a-9da2-a7e572d2c07e": "聚焦验收白色圆领T恤",
+            "03cc4314-a47a-4107-adb7-1af87c0cddd0": "多卡复验浅蓝衬衫",
+            "91f99fb7-f03d-4976-a86a-c0544527d63e": "多卡复验藏青条纹衫"
+        ]
+        let prefix = "ask.durable.garment."
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix))
+        let expectedIDs = Set(expectedItems.keys.map { prefix + $0 })
+        func assertCards() {
+            XCTAssertEqual(cards.count, 4)
+            XCTAssertEqual(Set(cards.allElementsBoundByIndex.map(\.identifier)), expectedIDs)
+            for name in expectedItems.values {
+                XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == %@", name)).count, 1)
+            }
+        }
+        assertCards()
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", marker)).count, 1)
+        XCTAssertFalse(cards.matching(NSPredicate(format: "value == %@", "已聚焦")).firstMatch.exists,
+                       "Opening completed history must not replay the previous transient focus")
+        XCTAssertFalse(app.staticTexts["处理进度"].exists)
+        XCTAssertFalse(app.staticTexts["处理完成"].exists)
+        try shot("J02-four-cards-in-history")
+
+        let spatialOrder = cards.allElementsBoundByIndex.sorted { $0.frame.minX < $1.frame.minX }
+        let first = try XCTUnwrap(spatialOrder.first)
+        let last = try XCTUnwrap(spatialOrder.last)
+        XCTAssertGreaterThan(last.frame.maxX, app.frame.maxX + 2, "Four native cards should form a horizontally scrollable row")
+        let y = first.frame.midY / app.frame.height
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: y))
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: y))
+
+        // A right-to-left finger swipe moves the content toward its right edge.
+        right.press(forDuration: 0.05, thenDragTo: left)
+        let rightDeadline = Date().addingTimeInterval(5)
+        while Date() < rightDeadline && (!last.isHittable || last.frame.maxX > app.frame.maxX + 2) {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertTrue(last.isHittable && last.frame.maxX <= app.frame.maxX + 2,
+                      "Rightmost garment should scroll fully into reach")
+        assertCards()
+        try shot("J03-rightmost-card-visible")
+
+        // A left-to-right finger swipe restores the leading cards.
+        left.press(forDuration: 0.05, thenDragTo: right)
+        let leftDeadline = Date().addingTimeInterval(5)
+        while Date() < leftDeadline && (!first.isHittable || first.frame.minX < app.frame.minX - 2) {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertTrue(first.isHittable && first.frame.minX >= app.frame.minX - 2,
+                      "Leftmost garment should scroll back into reach")
+        assertCards()
+        XCTAssertEqual(answer.label, "四件上装各有分工：黑色上衣正式度居中（50），最百搭，适合通勤与稍正式的场合；蓝色上衣同为50，比黑色柔和，适合日常办公与半正式搭配；白色上衣偏休闲（30），适合周末或叠穿提亮；藏青上衣同样偏休闲（30），更适合日常与轻松场合。把镜头聚焦在黑色长袖衫上：它是这四件里适用场景最广的一件，四季可穿、极简经典版型，配深色下装显利落，配浅色下装则更醒目，是衣橱里的安全牌。")
+        try shot("J04-leftmost-card-restored")
+    }
+
+    /// Opt-in acceptance against the isolated provider-enabled stack. Fixtures
+    /// are synthetic garments created via the real public import API.
+    func testHDurableLiveGarmentFocusAndReceipt() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AIDROBE_DURABLE_FOCUS_UI"] == "1")
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        let appearance = env["AIDROBE_DURABLE_FOCUS_APPEARANCE"] == "dark" ? "dark" : "light"
+        let multi = env["AIDROBE_DURABLE_FOCUS_MULTI"] == "1"
+        app.launchArguments = ["-aidrobe.display.appearance", appearance]
+        app.launch()
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil).lazy.compactMap {
+            NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+        }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        guard installed["AIDROBE_APP_ENV"] as? String == "development",
+              installed["AIDROBE_API_BASE_URL"] as? String == "http://127.0.0.1:18081",
+              (installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased() == "d3a7b8c1-4e92-4f6b-8d31-7a2c9e5f1048"
+        else { return XCTFail("Refusing to run outside the isolated disposable account") }
+
+        let entry = app.buttons["开发版本：以测试账号进入"]
+        if entry.waitForExistence(timeout: 3) {
+            entry.tap()
+            for title in ["跳过", "跳过", "直接进入"] {
+                let next = app.buttons[title]
+                if next.waitForExistence(timeout: 8) { next.tap() }
+            }
+        }
+        tab("衣橱")
+        let title = "聚焦验收白色圆领T恤"
+        let wardrobeItem = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        XCTAssertTrue(wardrobeItem.waitForExistence(timeout: 15), "Imported wardrobe item is missing")
+        try shot("H01-wardrobe-item")
+        startConversation()
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertFalse(app.staticTexts.matching(identifier: "ask.answer").firstMatch.exists, "Expected a fresh conversation")
+
+        let expectedItems = multi ? [
+            "d716fa99-a04a-4b2a-9da2-a7e572d2c07e": title,
+            "91f99fb7-f03d-4976-a86a-c0544527d63e": "多卡复验藏青条纹衫",
+            "03cc4314-a47a-4107-adb7-1af87c0cddd0": "多卡复验浅蓝衬衫",
+            "14dd85ca-3304-4b61-b111-de83b1ad95df": "多卡复验黑色长袖衫"
+        ] : ["d716fa99-a04a-4b2a-9da2-a7e572d2c07e": title]
+        let prefix = "ask.durable.garment."
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix))
+        let highlighted = cards.matching(NSPredicate(format: "value == %@", "已聚焦")).firstMatch
+        let expectedIDs = Set(expectedItems.keys.map { prefix + $0 })
+        let focusedItemID = multi
+            ? "14dd85ca-3304-4b61-b111-de83b1ad95df"
+            : "d716fa99-a04a-4b2a-9da2-a7e572d2c07e"
+        func assertUniqueCards() {
+            XCTAssertEqual(cards.count, expectedItems.count, "The current answer must own a single card per verified garment")
+            XCTAssertEqual(Set(cards.allElementsBoundByIndex.map(\.identifier)), expectedIDs)
+            for name in expectedItems.values {
+                XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == %@", name)).count, 1)
+            }
+        }
+        let marker = "简洁助手复验 \(multi ? "multi" : "single") \(appearance) \(UUID().uuidString.prefix(6))"
+        let question = multi
+            ? "比较我的衣橱中现有的四件上装，简短说明各自的用途，引用全部四件已有上装。最后请把黑色长袖衫聚焦展示；只比较单品，不需要整套搭配或天气。（\(marker)）"
+            : "请从我的衣橱中找出聚焦验收白色圆领T恤，展示并介绍这件已有衣物，只推荐这一件，不需要搭配其他单品。（\(marker)）"
+        ask(question)
+        XCTAssertTrue(app.staticTexts[question].waitForExistence(timeout: 5), "Submitted question should immediately be visible")
+        XCTAssertFalse(app.staticTexts["处理进度"].exists)
+        XCTAssertFalse(app.staticTexts["处理完成"].exists)
+        try shot("H01b-question-submitted")
+
+        let deadline = Date().addingTimeInterval(75)
+        var sawTile = false
+        var sawFocus = false
+        while Date() < deadline {
+            sawTile = sawTile || cards.count > 0
+            if highlighted.exists {
+                sawFocus = true
+                assertUniqueCards()
+                XCTAssertTrue(highlighted.isHittable, "Focus must reveal the real native card")
+                XCTAssertTrue(expectedIDs.contains(highlighted.identifier))
+                XCTAssertEqual(highlighted.identifier, prefix + focusedItemID, "The requested garment must be focused")
+                let top = app.buttons["ask.history"].firstMatch.frame.maxY
+                XCTAssertGreaterThanOrEqual(highlighted.frame.minY, top - 2, "Focused card must not sit behind pinned conversation controls")
+                XCTAssertLessThanOrEqual(highlighted.frame.maxY, input.frame.minY + 2, "Focused card must be above the composer")
+                try shot("H02-focused")
+                break
+            }
+            if app.descendants(matching: .any)["ask.durable.domainCommit.failed"].firstMatch.exists { break }
+            if app.staticTexts["已保存"].exists && app.staticTexts.matching(identifier: "ask.answer").firstMatch.exists {
+                // A provider fallback is not a successful multi-garment answer.
+                // Still allow the brief canonical hydration/focus transition.
+                if !sawTile {
+                    Thread.sleep(forTimeInterval: 2)
+                    if cards.count == 0 {
+                        try shot("H02-provider-no-garments")
+                        XCTFail("Saved provider answer contained no verified garment references")
+                        return
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertTrue(sawTile, "The verified garment projection must render the existing native garment tile")
+        XCTAssertTrue(sawFocus, "The native tile must enter its transient focus state")
+        XCTAssertTrue(app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.matching(identifier: "ask.answer").firstMatch.waitForExistence(timeout: 15))
+        assertUniqueCards()
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", question)).count, 1)
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "已保存")).count, 1)
+        XCTAssertFalse(app.staticTexts["处理进度"].exists)
+        XCTAssertFalse(app.staticTexts["处理完成"].exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "任务步骤")).firstMatch.exists)
+        try shot("H03-answer-and-garment")
+        let idle = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: highlighted)
+        XCTAssertEqual(XCTWaiter.wait(for: [idle], timeout: 10), .completed, "Highlight should clear")
+        try shot("H04-focus-cleared")
+        if multi {
+            let spatialOrder = cards.allElementsBoundByIndex.sorted { $0.frame.minX < $1.frame.minX }
+            let first = try XCTUnwrap(spatialOrder.first)
+            let last = try XCTUnwrap(spatialOrder.last)
+            let focusedCard = cards.matching(NSPredicate(format: "identifier == %@", prefix + focusedItemID)).firstMatch
+            XCTAssertTrue(focusedCard.isHittable, "Tool focus should reveal the requested garment regardless of model ordering")
+            XCTAssertEqual(highlighted.identifier, prefix + focusedItemID)
+            XCTAssertGreaterThan(last.frame.maxX, app.frame.maxX + 2, "The native row should expose horizontal overflow for four cards")
+            let y = first.frame.midY / app.frame.height
+            let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: y))
+            let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: y))
+
+            // Swipe toward the final spatial card, then return to the first.
+            // Never infer visual order from a dictionary or server item order.
+            right.press(forDuration: 0.05, thenDragTo: left)
+            let lastDeadline = Date().addingTimeInterval(5)
+            while Date() < lastDeadline && (!last.isHittable || last.frame.maxX > app.frame.maxX + 2) {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            XCTAssertTrue(last.isHittable && last.frame.maxX <= app.frame.maxX + 2, "Rightmost garment must scroll fully into reach")
+            assertUniqueCards()
+            try shot("H04b-last-garment-visible")
+
+            left.press(forDuration: 0.05, thenDragTo: right)
+            let firstDeadline = Date().addingTimeInterval(5)
+            while Date() < firstDeadline && (!first.isHittable || first.frame.minX < app.frame.minX - 2) {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            XCTAssertTrue(first.isHittable && first.frame.minX >= app.frame.minX - 2, "Leftmost garment must scroll back into reach")
+            assertUniqueCards()
+            try shot("H04c-first-garment-visible")
+        }
+        // Background/foreground is also checked against the authoritative receipt
+        // and request logs outside this test: no repeated execution or submission.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+        app.activate()
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(highlighted.exists, "A handled focus must not execute again on reconnect")
+        assertUniqueCards()
+        try shot("H05-reconnected")
+
+        let canonical = app.staticTexts.matching(identifier: "ask.answer").firstMatch.label
+        app.buttons["新对话"].firstMatch.tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        app.buttons["ask.history"].tap()
+        XCTAssertTrue(app.navigationBars["之前问过"].waitForExistence(timeout: 10))
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", question)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 10))
+        assertUniqueCards()
+        XCTAssertEqual(app.staticTexts.matching(identifier: "ask.answer").firstMatch.label, canonical)
+        XCTAssertFalse(highlighted.exists, "History reopen must not replay completed native tool effects")
+        try shot("H06-history-reopened")
+    }
+}

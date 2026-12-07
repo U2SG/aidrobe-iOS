@@ -9,6 +9,173 @@ struct AskGarment: Identifiable, Equatable {
     let isInWardrobe: Bool
 }
 
+
+enum AskAnswerComponentKind: Equatable {
+    case weather, narrative, styling, garments, trip
+}
+
+/// A typed, allowlisted native component. The model never supplies SwiftUI,
+/// HTML, Markdown execution or arbitrary view names.
+enum AskAnswerComponent: Identifiable {
+    case weather(Wire.AskWeatherContext)
+    case narrative(String)
+    case styling(Wire.StylingResponse, needsOutfitUpdate: Bool)
+    case garments([AskGarment])
+    case trip(Wire.AskTripIntent)
+
+    var kind: AskAnswerComponentKind {
+        switch self {
+        case .weather: .weather
+        case .narrative: .narrative
+        case .styling: .styling
+        case .garments: .garments
+        case .trip: .trip
+        }
+    }
+
+    var id: String {
+        switch self {
+        case let .weather(value):
+            "weather:\(value.date):\(value.locationName):\(String(describing: value.kind))"
+        case .narrative:
+            "narrative"
+        case let .styling(value, _):
+            "styling:\(value.conversationId):\(value.revision)"
+        case .garments:
+            "garments"
+        case .trip:
+            "trip"
+        }
+    }
+}
+
+/// Deterministic presentation plan from canonical business data. Only verified
+/// server fields can add a component; empty/legacy fields simply omit it.
+struct AskAnswerComposition {
+    let components: [AskAnswerComponent]
+
+    init(
+        text: String,
+        weatherContexts: [Wire.AskWeatherContext] = [],
+        styling: Wire.StylingResponse? = nil,
+        needsOutfitUpdate: Bool = false,
+        garments: [AskGarment] = [],
+        tripIntent: Wire.AskTripIntent? = nil
+    ) {
+        var seenWeather = Set<String>()
+        let weather = weatherContexts.filter { value in
+            let key = "\(value.date)|\(value.locationName)|\(value.kind)"
+            return seenWeather.insert(key).inserted
+        }
+
+        var narrative = text
+        let summaries = weather.compactMap { $0.summary }.filter { !$0.isEmpty }
+        if !summaries.isEmpty {
+            let prefix = summaries.joined(separator: "\n") + "\n\n"
+            if narrative.hasPrefix(prefix) {
+                narrative.removeFirst(prefix.count)
+            }
+        }
+
+        var blocks: [AskAnswerComponent] = weather.map(AskAnswerComponent.weather)
+        if !narrative.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            blocks.append(.narrative(narrative))
+        }
+        if let styling {
+            blocks.append(.styling(styling, needsOutfitUpdate: needsOutfitUpdate))
+        }
+        var seenGarments = Set<String>()
+        let uniqueGarments = garments.filter { seenGarments.insert($0.id).inserted }
+        if !uniqueGarments.isEmpty {
+            blocks.append(.garments(uniqueGarments))
+        }
+        if let tripIntent, tripIntent.isTrip {
+            blocks.append(.trip(tripIntent))
+        }
+        components = blocks
+    }
+}
+
+
+/// One owner for a Durable answer's native garment row. History is still
+/// rendered per turn: references to the same garment in different answers
+/// are not duplicates. Projection cards survive until the matching canonical
+/// answer is hydrated, and then join that answer rather than a second shelf.
+@MainActor
+struct AskGarmentPresentation {
+    enum Destination: Hashable {
+        case answer(UUID)
+        case pending
+        case currentOutfit
+    }
+
+    let answerEntryID: UUID?
+    let answerGarments: [AskGarment]
+    let pendingGarments: [AskGarment]
+    private let currentOutfitID: String?
+    private let currentOutfitItemIDs: Set<String>
+
+    init(
+        entries: [AskModel.Entry],
+        answerID: String?,
+        projectedGarments: [AskGarment],
+        currentOutfitID: String? = nil,
+        currentOutfitItemIDs: Set<String> = []
+    ) {
+        self.currentOutfitID = currentOutfitID
+        self.currentOutfitItemIDs = currentOutfitItemIDs
+        let matchingEntry = entries.last { entry in
+            guard let answerID, !answerID.isEmpty,
+                  case let .answered(sessionID, text, _) = entry.state else { return false }
+            return sessionID == answerID && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        answerEntryID = matchingEntry?.id
+        if let matchingEntry, case let .answered(_, _, garments) = matchingEntry.state {
+            // Prefer the existing canonical card (which may carry a historical
+            // snapshot), but use the verified live projection to fill gaps.
+            let merged = Self.unique(garments + projectedGarments)
+            answerGarments = Self.excludingCurrentOutfit(
+                merged, for: matchingEntry, outfitID: currentOutfitID, itemIDs: currentOutfitItemIDs
+            )
+            pendingGarments = []
+        } else {
+            answerGarments = []
+            pendingGarments = Self.unique(projectedGarments)
+        }
+    }
+
+    func garments(for entry: AskModel.Entry) -> [AskGarment] {
+        if entry.id == answerEntryID { return answerGarments }
+        guard case let .answered(_, _, garments) = entry.state else { return [] }
+        return Self.excludingCurrentOutfit(
+            Self.unique(garments), for: entry, outfitID: currentOutfitID, itemIDs: currentOutfitItemIDs
+        )
+    }
+
+    func destination(for itemID: String?) -> Destination? {
+        guard let itemID else { return nil }
+        if let answerEntryID, answerGarments.contains(where: { $0.id == itemID }) {
+            return .answer(answerEntryID)
+        }
+        if pendingGarments.contains(where: { $0.id == itemID }) { return .pending }
+        if currentOutfitItemIDs.contains(itemID) { return .currentOutfit }
+        return nil
+    }
+
+    private static func unique(_ garments: [AskGarment]) -> [AskGarment] {
+        var seen = Set<String>()
+        return garments.filter { seen.insert($0.id).inserted }
+    }
+
+    private static func excludingCurrentOutfit(
+        _ garments: [AskGarment], for entry: AskModel.Entry,
+        outfitID: String?, itemIDs: Set<String>
+    ) -> [AskGarment] {
+        guard let outfitID, entry.styling?.outfit.outfitId == outfitID else { return garments }
+        return garments.filter { !itemIDs.contains($0.id) }
+    }
+}
+
 @MainActor
 @Observable
 final class AskModel {
@@ -28,6 +195,8 @@ final class AskModel {
         var state: State
         var feedback: FeedbackKind?
         var styling: Wire.StylingResponse?
+        var weatherContexts: [Wire.AskWeatherContext]
+        var tripIntent: Wire.AskTripIntent?
         var needsOutfitUpdate: Bool
         var requestID: String
         var conversationID: String?
@@ -39,6 +208,7 @@ final class AskModel {
 
         init(
             id: UUID = UUID(), createdAt: Date = .now, question: String, state: State, styling: Wire.StylingResponse? = nil,
+            weatherContexts: [Wire.AskWeatherContext] = [], tripIntent: Wire.AskTripIntent? = nil,
             needsOutfitUpdate: Bool = false,
             conversationID: String? = nil, expectedRevision: Int? = nil, baseOutfitID: String? = nil,
             inspirationID: String? = nil, inspirationOnly: Bool = false
@@ -48,6 +218,8 @@ final class AskModel {
             self.question = question
             self.state = state
             self.styling = styling
+            self.weatherContexts = weatherContexts
+            self.tripIntent = tripIntent
             self.needsOutfitUpdate = needsOutfitUpdate
             self.requestID = id.uuidString
             self.conversationID = conversationID
@@ -224,6 +396,8 @@ final class AskModel {
                 garments: garments(ids: answer.itemRefs, snapshots: answer.itemRefSnapshots ?? [])
             )
             entries[index].styling = answer.styling
+            entries[index].weatherContexts = answer.weatherContexts ?? []
+            entries[index].tripIntent = answer.tripIntent
             entries[index].needsOutfitUpdate = answer.designBrief?.needsOutfitUpdate == true
             baseOutfit = nil
             conversationID = answer.conversationId ?? conversationID
@@ -314,6 +488,55 @@ final class AskModel {
         }
     }
 
+    /// Returns whether the active conversation already displays the canonical answer for `sessionID`.
+    func hasAnswered(sessionID: String?) -> Bool {
+        guard let sessionID, !sessionID.isEmpty else { return false }
+        return entries.contains { entry in
+            if case let .answered(id, text, _) = entry.state {
+                return id == sessionID && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return false
+        }
+    }
+
+    /// Synchronizes a confirmed server conversation into the active Ask timeline without
+    /// flashing a full-screen restoration spinner or wiping already-visible entries on transient failure.
+    @discardableResult
+    func syncConfirmedConversation(
+        _ id: String, answerID: String? = nil, prefetched: Wire.AskConversationResponse? = nil
+    ) async -> Bool {
+        guard accountGeneration == AccountLocalData.generation else { return false }
+        if conversationID == id, hasAnswered(sessionID: answerID) {
+            return true
+        }
+        let expectedEpoch = epoch
+        let packingRevision = packing.listRevision
+        purchaseRevision = UUID()
+        let purchasesVersion = purchaseRevision
+        let previousConversationID = conversationID
+        do {
+            // Reuse the already authenticated response used to resolve this
+            // exact answer, rather than requesting a second copy that may lag.
+            let result: Wire.AskConversationResponse
+            if let prefetched { result = prefetched }
+            else { result = try await api.send(Endpoints.askConversation(id)) }
+            guard isCurrent(expectedEpoch), !Task.isCancelled, result.conversationId == id else { return false }
+            guard (result.messages ?? []).contains(where: {
+                $0.role == "assistant" && (answerID == nil || $0.askSessionId == answerID)
+                    && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) else { return false }
+            applyRestoredConversation(
+                result,
+                previousConversationID: previousConversationID,
+                packingRevision: packingRevision,
+                purchasesVersion: purchasesVersion
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func reopenConversation(_ id: String) async {
         resetConversation()
         await restore(id)
@@ -380,7 +603,7 @@ final class AskModel {
                 state: .answered(
                     sessionID: item.askSessionId, text: item.answer ?? "",
                     garments: garments(ids: item.itemRefs ?? [], snapshots: item.itemRefSnapshots ?? [])
-                ), styling: item.styling
+                ), styling: item.styling, weatherContexts: item.weatherContexts ?? [], tripIntent: item.tripIntent
             )]
         }
     }
@@ -411,54 +634,12 @@ final class AskModel {
         do {
             let result = try await api.send(Endpoints.askConversation(id))
             guard isCurrent(expectedEpoch), !Task.isCancelled else { return }
-            var restored: [Entry] = []
-            var question: String?
-            for message in result.messages ?? [] {
-                if message.role == "user" { question = message.content }
-                else if message.role == "assistant" {
-                    let ids = message.itemRefs ?? message.styling?.outfit.items.map(\.itemId) ?? []
-                    restored.append(Entry(
-                        id: UUID(uuidString: message.id) ?? UUID(),
-                        createdAt: message.createdAt,
-                        question: question ?? "调整后的搭配",
-                        state: .answered(
-                            sessionID: message.askSessionId, text: message.content,
-                            garments: garments(ids: ids, snapshots: message.itemRefSnapshots ?? [])
-                        ), styling: message.styling, needsOutfitUpdate: message.designBrief?.needsOutfitUpdate == true
-                    ))
-                    question = nil
-                }
-            }
-            entries = restored
-            photoImports.restore(
-                result.importTasks ?? [], at: restored.last?.createdAt ?? .now,
-                keepingLocal: previousConversationID == result.conversationId
+            applyRestoredConversation(
+                result,
+                previousConversationID: previousConversationID,
+                packingRevision: packingRevision,
+                purchasesVersion: purchasesVersion
             )
-            conversationID = result.conversationId
-            baseOutfit = nil
-            let sourceID = result.designBrief?.constraints.inspirationId ?? result.styling?.constraints.inspirationId
-            if inspiration?.id != sourceID { inspiration = nil }
-            styling = result.styling
-            designBrief = result.designBrief
-            tripDays = result.messages?.reversed().first { $0.tripIntent?.isTrip == true }?.tripIntent?.durationDays
-            if packingRevision == packing.listRevision || packingList?.conversationId != result.conversationId {
-                syncPackingList(result.packingList)
-            }
-            if purchasesVersion == purchaseRevision || previousConversationID != result.conversationId {
-                syncPurchases(result.purchaseDecisions ?? [], conversationID: result.conversationId)
-            }
-            if let result = result.styling {
-                outfitActions.syncOutfit(result.outfit, recommendationDate: result.recommendationDate)
-            } else {
-                outfitActions.clearOutfitWear()
-            }
-            bookmark?.save(result.conversationId)
-            restorationFailure = nil
-            actionFailure = nil
-            needsLatestVersion = false
-            restoringID = nil
-            actionRequestIDs = [:]
-            retryAction = nil
         } catch {
             guard isCurrent(expectedEpoch) else { return }
             if Task.isCancelled { return }
@@ -470,6 +651,63 @@ final class AskModel {
                 restorationFailure = "这段对话暂时无法继续，可以重新说说你的想法。"
             }
         }
+    }
+
+    private func applyRestoredConversation(
+        _ result: Wire.AskConversationResponse,
+        previousConversationID: String?,
+        packingRevision: UUID,
+        purchasesVersion: UUID
+    ) {
+        var restored: [Entry] = []
+        var question: String?
+        for message in result.messages ?? [] {
+            if message.role == "user" { question = message.content }
+            else if message.role == "assistant" {
+                let ids = message.itemRefs ?? message.styling?.outfit.items.map(\.itemId) ?? []
+                restored.append(Entry(
+                    id: UUID(uuidString: message.id) ?? UUID(),
+                    createdAt: message.createdAt,
+                    question: question ?? "调整后的搭配",
+                    state: .answered(
+                        sessionID: message.askSessionId, text: message.content,
+                        garments: garments(ids: ids, snapshots: message.itemRefSnapshots ?? [])
+                    ), styling: message.styling, weatherContexts: message.weatherContexts ?? [],
+                    tripIntent: message.tripIntent, needsOutfitUpdate: message.designBrief?.needsOutfitUpdate == true
+                ))
+                question = nil
+            }
+        }
+        entries = restored
+        photoImports.restore(
+            result.importTasks ?? [], at: restored.last?.createdAt ?? .now,
+            keepingLocal: previousConversationID == result.conversationId
+        )
+        conversationID = result.conversationId
+        baseOutfit = nil
+        let sourceID = result.designBrief?.constraints.inspirationId ?? result.styling?.constraints.inspirationId
+        if inspiration?.id != sourceID { inspiration = nil }
+        styling = result.styling
+        designBrief = result.designBrief
+        tripDays = result.messages?.reversed().first { $0.tripIntent?.isTrip == true }?.tripIntent?.durationDays
+        if packingRevision == packing.listRevision || packingList?.conversationId != result.conversationId {
+            syncPackingList(result.packingList)
+        }
+        if purchasesVersion == purchaseRevision || previousConversationID != result.conversationId {
+            syncPurchases(result.purchaseDecisions ?? [], conversationID: result.conversationId)
+        }
+        if let result = result.styling {
+            outfitActions.syncOutfit(result.outfit, recommendationDate: result.recommendationDate)
+        } else {
+            outfitActions.clearOutfitWear()
+        }
+        bookmark?.save(result.conversationId)
+        restorationFailure = nil
+        actionFailure = nil
+        needsLatestVersion = false
+        restoringID = nil
+        actionRequestIDs = [:]
+        retryAction = nil
     }
 
     /// Refreshes the authoritative version without discarding a failed question
@@ -618,7 +856,7 @@ final class AskModel {
         epoch == expectedEpoch && accountGeneration == AccountLocalData.generation
     }
 
-    private func garments(ids: [String], snapshots: [Wire.AskItemRefSnapshot]) -> [AskGarment] {
+    func garments(ids: [String], snapshots: [Wire.AskItemRefSnapshot]) -> [AskGarment] {
         var seen = Set<String>()
         return ids.filter { seen.insert($0).inserted }.compactMap { id in
             if let item = wardrobe.item(id) {
