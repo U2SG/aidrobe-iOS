@@ -906,7 +906,20 @@ struct AskView<Tools: View>: View {
             if draft == question { draft = "" }
             isTyping = false
             followsSubmittedTurn = true
-            Task { await durable.sendQuestion(trimmed) }
+            let initialConversationPrecondition: DomainPrecondition?
+            if let conversationID = model.conversationID {
+                initialConversationPrecondition = try? DomainPrecondition(
+                    aggregateId: conversationID,
+                    expectedRevision: Int64(model.expectedRevision ?? 0)
+                )
+            } else {
+                initialConversationPrecondition = nil
+            }
+            Task {
+                await durable.sendQuestion(
+                    trimmed, initialConversationPrecondition: initialConversationPrecondition
+                )
+            }
             return
         }
         guard model.ask(question) else { return }

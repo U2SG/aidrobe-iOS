@@ -601,7 +601,10 @@ final class DurableAskController {
     // MARK: - User Actions
 
     @discardableResult
-    func sendQuestion(_ question: String) async -> Bool {
+    func sendQuestion(
+        _ question: String,
+        initialConversationPrecondition: DomainPrecondition? = nil
+    ) async -> Bool {
         guard canSubmitQuestion else { return false }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 2000 else { return false }
@@ -632,7 +635,10 @@ final class DurableAskController {
         }
         do {
             try await persistSubmittedTurn()
-            _ = try await currentSession.sendAsk(question: trimmed, runId: runID)
+            _ = try await currentSession.sendAsk(
+                question: trimmed, runId: runID,
+                initialConversationPrecondition: initialConversationPrecondition
+            )
             return isActiveAccount && submittedTurn?.runID == runID
         } catch DurableError.notFound {
             // Definitive 404: provision a new Thread, never replay an uncertain
@@ -660,7 +666,10 @@ final class DurableAskController {
             }
             do {
                 try await persistSubmittedTurn()
-                _ = try await freshSession.sendAsk(question: trimmed, runId: runID)
+                _ = try await freshSession.sendAsk(
+                    question: trimmed, runId: runID,
+                    initialConversationPrecondition: initialConversationPrecondition
+                )
                 return isActiveAccount && submittedTurn?.runID == runID
             } catch {
                 guard isActiveAccount, submittedTurn?.runID == runID else { return false }
