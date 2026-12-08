@@ -1,0 +1,26 @@
+[
+  {
+    "attachments": [
+      {
+        "configurationName": "Canonical Live Stream",
+        "deviceId": "DE16E965-2525-44F5-B4B8-C1173A727F2C",
+        "deviceName": "iPhone 17",
+        "exportedFileName": "M02-preference-forgotten-second-turn.png",
+        "isAssociatedWithFailure": false,
+        "suggestedHumanReadableName": "M02-preference-forgotten-second-turn_0_BB05831F-A4FA-49AE-A381-EFBA9DA59518.png",
+        "timestamp": 1796701313.523
+      },
+      {
+        "configurationName": "Canonical Live Stream",
+        "deviceId": "DE16E965-2525-44F5-B4B8-C1173A727F2C",
+        "deviceName": "iPhone 17",
+        "exportedFileName": "M01-preference-remembered-first-turn.png",
+        "isAssociatedWithFailure": false,
+        "suggestedHumanReadableName": "M01-preference-remembered-first-turn_0_731CA657-C644-4130-A3F4-F0A89176276C.png",
+        "timestamp": 1796701304.193
+      }
+    ],
+    "testIdentifier": "RealDataSimulatorUITests/testMDurableMultiTurnPreferenceMemoryContinuity()",
+    "testIdentifierURL": "test://com.apple.xcode/Aidrobe/AidrobeUITests/RealDataSimulatorUITests/testMDurableMultiTurnPreferenceMemoryContinuity"
+  }
+]
