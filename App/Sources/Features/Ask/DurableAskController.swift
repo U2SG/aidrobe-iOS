@@ -1,6 +1,35 @@
 import AidrobeKit
 import Foundation
+import OSLog
 import SwiftUI
+
+/// Process-local user-perceived latency, never persisted or reconstructed
+/// from historical timestamps. Missing observations remain nil.
+struct AskRunTiming: Equatable {
+    enum Milestone: String, Hashable {
+        case firstActivity = "first_activity"
+        case firstStreamText = "first_stream_text"
+        case firstAnswerText = "first_answer_text"
+        case terminal
+        case canonicalHydration = "canonical_hydration"
+        case firstStructuredComponent = "first_structured_component"
+        case canonicalComponentsPresented = "canonical_components_presented"
+    }
+
+    let runID: String
+    let startedAt: ContinuousClock.Instant
+    private(set) var elapsedMilliseconds: [Milestone: Int64] = [:]
+    var interrupted = false
+
+    @discardableResult
+    mutating func mark(_ milestone: Milestone, at now: ContinuousClock.Instant) -> Int64? {
+        guard elapsedMilliseconds[milestone] == nil, now >= startedAt else { return nil }
+        let parts = startedAt.duration(to: now).components
+        let milliseconds = parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000
+        elapsedMilliseconds[milestone] = milliseconds
+        return milliseconds
+    }
+}
 
 /// Bridges the serialized `DurableThreadSession` actor to SwiftUI (`@MainActor`),
 /// wiring capabilities discovery, native `ui.focus_garment_slot` routing,
@@ -34,9 +63,14 @@ final class DurableAskController {
         let previousAnswerID: String?
         let previousMessageIDs: Set<String>
         let previousCommitID: String?
+        var createdAt: Date = .now
+        var entryID: UUID? { UUID(uuidString: runID) }
     }
 
     private(set) var submittedTurn: SubmittedTurn?
+    private(set) var runTiming: AskRunTiming?
+    private var timingMessageIDs: Set<String> = []
+    private let timingLogger = Logger(subsystem: "app.aidrobe.ios", category: "AskTiming")
     private(set) var availability: Availability = .unknown
     private(set) var capabilities: CapabilitiesResponse?
     private(set) var snapshot: DurableSessionSnapshot?
@@ -71,6 +105,7 @@ final class DurableAskController {
     private var focusClearTask: Task<Void, Never>?
     private var invalidationTask: Task<Void, Never>?
     private var answerResolutionTask: Task<Void, Never>?
+    private var submissionPersistenceTask: Task<Void, Error>?
     private var lastResolvedAnswerKey: String?
     private var requestedWardrobeRefreshForIDs: Set<String> = []
 
@@ -224,6 +259,26 @@ final class DurableAskController {
         return visibleProjectedMessages.filter { !submittedTurn.previousMessageIDs.contains($0.id) }
     }
 
+    /// A single Run-owned timeline row survives text deltas and canonical hydration.
+    /// The canonical entry receives the same identity when the conversation is read.
+    func provisionalEntry(canonicalEntryID: UUID?, garments: [AskGarment]) -> AskModel.Entry? {
+        guard let turn = submittedTurn, let id = turn.entryID else { return nil }
+        guard submittedTurnAwaitingProjection || canonicalEntryID == nil else { return nil }
+        let awaitingNew = submittedTurnAwaitingProjection
+        let resolved = resolvedAnswer.flatMap { answer in
+            !awaitingNew && (confirmedAnswerID == nil || answer.answerID == confirmedAnswerID) ? answer : nil
+        }
+        let streamed = currentTurnProjectedMessages.filter { $0.role == "assistant" }
+            .map(\.content).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return AskModel.Entry(
+            id: id, createdAt: turn.createdAt, question: turn.question,
+            state: .answered(sessionID: nil, text: resolved?.text ?? streamed,
+                             garments: awaitingNew ? [] : garments),
+            styling: resolved?.styling, weatherContexts: resolved?.weatherContexts ?? [],
+            tripIntent: resolved?.tripIntent
+        )
+    }
+
     /// Non-nil when the thread has a pending cross-device interrupt awaiting user decision.
     /// Automatically clears to `nil` when `durable.interrupt.resolved` arrives from any device.
     var activeInterruptedRun: ProjectedRun? {
@@ -270,9 +325,7 @@ final class DurableAskController {
         guard isActiveAccount else { return }
         guard let binding else {
             // No Durable Thread bound to this business conversation: stay detached with zero 404 requests.
-            if session != nil {
-                await detach()
-            }
+            await detach()
             activeConversationID = conversationID
             return
         }
@@ -283,6 +336,83 @@ final class DurableAskController {
         await attachThread(id: binding.threadId, createIfNew: false)
         if isActiveAccount {
             activeConversationID = conversationID
+        }
+    }
+
+    /// Recover a first or follow-up Ask even when no conversation ID has been
+    /// committed yet. This method only reads status and subscribes; it never
+    /// recreates a Run or invokes a model.
+    @discardableResult
+    func restoreActiveSubmission() async -> Bool {
+        guard isActiveAccount else { return false }
+        if session != nil { return submittedTurn != nil }
+        guard let record = try? await storage.loadActiveAsk(
+            serverURL: serverURL.absoluteString, accountId: accountID, productCode: DurableProtocol.productCode
+        ), isActiveAccount, session == nil else { return false }
+
+        submittedTurn = SubmittedTurn(
+            runID: record.runId, question: record.question, previousAnswerID: record.previousAnswerId,
+            previousMessageIDs: record.previousMessageIds, previousCommitID: record.previousCommitId,
+            createdAt: record.createdAt
+        )
+        submissionAdmissionFailed = false
+        // An offline cold start must not silently fall back to a fresh legacy
+        // Ask while a durable Run may still be executing on the server.
+        guard isDurableAskActive else {
+            actionError = "暂时无法连接上次提问，请恢复连接后继续。"
+            return true
+        }
+        isSending = true
+        defer { if submittedTurn?.runID == record.runId { isSending = false } }
+        await attachThread(id: record.scope.threadId, preservingSubmission: true)
+        guard isActiveAccount, submittedTurn?.runID == record.runId, let currentSession = session else { return false }
+        let current = await currentSession.currentSnapshot()
+        guard isActiveAccount, session === currentSession, submittedTurn?.runID == record.runId else { return false }
+        // A newer stream snapshot may already have been applied. Never roll the UI cursor back.
+        if snapshot == nil || current.appliedSeq > (snapshot?.appliedSeq ?? 0) {
+            applySnapshot(current)
+        }
+        if submittedRun == nil, snapshot?.hasPendingRunIntent != true {
+            do {
+                let status = try await client.getRun(runId: record.runId)
+                guard isActiveAccount, session === currentSession, submittedTurn?.runID == record.runId else { return false }
+                if status.threadId.caseInsensitiveCompare(record.scope.threadId) != .orderedSame
+                    || status.runId.caseInsensitiveCompare(record.runId) != .orderedSame {
+                    actionError = "无法核对上次提问的运行身份，请稍后重新读取。"
+                }
+            } catch DurableError.notFound {
+                guard isActiveAccount, session === currentSession, submittedTurn?.runID == record.runId else { return false }
+                // A crash before durable admission can leave a bookmark but no
+                // server Run. Do not silently create another one.
+                if submittedRun == nil, snapshot?.hasPendingRunIntent != true {
+                    submissionAdmissionFailed = true
+                    actionError = "上次提问未被服务端确认，可以重新提交。"
+                }
+            } catch {
+                guard isActiveAccount, session === currentSession, submittedTurn?.runID == record.runId else { return false }
+                actionError = "正在核对上次提问，请勿重复发送。"
+            }
+        }
+        return true
+    }
+
+    private func persistSubmittedTurn() async throws {
+        guard isActiveAccount, let turn = submittedTurn, let threadID = activeThreadID else {
+            throw CancellationError()
+        }
+        let record = DurableAskRecoveryRecord(
+            scope: DurableThreadScope(serverURL: serverURL, accountId: accountID,
+                                      productCode: DurableProtocol.productCode, threadId: threadID),
+            runId: turn.runID, question: turn.question, previousAnswerId: turn.previousAnswerID,
+            previousMessageIds: turn.previousMessageIDs, previousCommitId: turn.previousCommitID,
+            createdAt: turn.createdAt
+        )
+        let storage = self.storage
+        let task = Task { try await storage.saveActiveAsk(record) }
+        submissionPersistenceTask = task
+        try await task.value
+        guard isActiveAccount, activeThreadID == threadID, submittedTurn?.runID == turn.runID else {
+            throw CancellationError()
         }
     }
 
@@ -362,6 +492,11 @@ final class DurableAskController {
     func enterForeground() async {
         guard isActiveAccount else { return }
         isViewVisible = true
+        if session == nil, submittedTurn != nil {
+            await probeCapabilities()
+            _ = await restoreActiveSubmission()
+            return
+        }
         guard let currentSession = session else { return }
         do {
             try await currentSession.enterForeground()
@@ -375,8 +510,12 @@ final class DurableAskController {
     }
 
     func detach(preservingSubmission: Bool = false) async {
+        let previousRunID = submittedTurn?.runID
+        let pendingWrite = submissionPersistenceTask
         if !preservingSubmission {
             submittedTurn = nil
+            runTiming = nil
+            timingMessageIDs.removeAll()
             submissionAdmissionFailed = false
             isSending = false
         }
@@ -400,7 +539,14 @@ final class DurableAskController {
         cancellingRunIDs.removeAll()
         focusedGarmentID = nil
         actionError = nil
-        if !preservingSubmission { isSending = false }
+        if !preservingSubmission {
+            _ = try? await pendingWrite?.value
+            try? await storage.removeActiveAsk(
+                serverURL: serverURL.absoluteString, accountId: accountID, productCode: DurableProtocol.productCode,
+                expectedRunId: previousRunID
+            )
+            isSending = false
+        }
     }
 
     /// Permanently tears down this controller for sign-out, token expiry, account deletion,
@@ -413,6 +559,8 @@ final class DurableAskController {
         }
         isInvalidated = true
         submittedTurn = nil
+        runTiming = nil
+        timingMessageIDs.removeAll()
         submissionAdmissionFailed = false
         isViewVisible = false
         updatesTask?.cancel()
@@ -439,7 +587,9 @@ final class DurableAskController {
         isSending = false
         requestedWardrobeRefreshForIDs.removeAll()
 
+        let pendingWrite = submissionPersistenceTask
         let task = Task<Void, Never> { @MainActor in
+            _ = try? await pendingWrite?.value
             if let existingSession {
                 await existingSession.invalidate()
             }
@@ -451,12 +601,17 @@ final class DurableAskController {
     // MARK: - User Actions
 
     @discardableResult
-    func sendQuestion(_ question: String) async -> Bool {
+    func sendQuestion(
+        _ question: String,
+        initialConversationPrecondition: DomainPrecondition? = nil
+    ) async -> Bool {
         guard canSubmitQuestion else { return false }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 2000 else { return false }
 
         let runID = UUID().uuidString
+        runTiming = AskRunTiming(runID: runID, startedAt: ContinuousClock().now)
+        timingMessageIDs.removeAll()
         let needsThread = session == nil || snapshot?.isThreadUnavailable == true
         submittedTurn = SubmittedTurn(
             runID: runID, question: trimmed,
@@ -479,7 +634,11 @@ final class DurableAskController {
             return false
         }
         do {
-            _ = try await currentSession.sendAsk(question: trimmed, runId: runID)
+            try await persistSubmittedTurn()
+            _ = try await currentSession.sendAsk(
+                question: trimmed, runId: runID,
+                initialConversationPrecondition: initialConversationPrecondition
+            )
             return isActiveAccount && submittedTurn?.runID == runID
         } catch DurableError.notFound {
             // Definitive 404: provision a new Thread, never replay an uncertain
@@ -496,7 +655,8 @@ final class DurableAskController {
             guard isActiveAccount, submittedTurn?.runID == runID else { return false }
             submittedTurn = SubmittedTurn(
                 runID: runID, question: trimmed, previousAnswerID: nil,
-                previousMessageIDs: [], previousCommitID: nil
+                previousMessageIDs: [], previousCommitID: nil,
+                createdAt: submittedTurn?.createdAt ?? .now
             )
             await attachThread(id: UUID().uuidString, createIfNew: true, preservingSubmission: true)
             guard isActiveAccount, submittedTurn?.runID == runID, let freshSession = session else { return false }
@@ -505,7 +665,11 @@ final class DurableAskController {
                 return false
             }
             do {
-                _ = try await freshSession.sendAsk(question: trimmed, runId: runID)
+                try await persistSubmittedTurn()
+                _ = try await freshSession.sendAsk(
+                    question: trimmed, runId: runID,
+                    initialConversationPrecondition: initialConversationPrecondition
+                )
                 return isActiveAccount && submittedTurn?.runID == runID
             } catch {
                 guard isActiveAccount, submittedTurn?.runID == runID else { return false }
@@ -617,6 +781,7 @@ final class DurableAskController {
     private func applySnapshot(_ next: DurableSessionSnapshot) {
         guard isActiveAccount else { return }
         snapshot = next
+        observeRunTiming(next)
         if case let .upgradeRequired(digest) = next.connectionState {
             availability = .upgradeRequired(serverDigest: digest)
         }
@@ -672,6 +837,71 @@ final class DurableAskController {
                 guard let self, self.isActiveAccount else { return }
                 await self.wardrobe.load()
             }
+        }
+    }
+
+    // MARK: - Process-local latency observations
+
+    private func markTiming(_ milestone: AskRunTiming.Milestone, at now: ContinuousClock.Instant = ContinuousClock().now) {
+        guard isActiveAccount, var timing = runTiming, timing.runID == submittedTurn?.runID,
+              let elapsed = timing.mark(milestone, at: now) else { return }
+        runTiming = timing
+        // Only an opaque Run ID, stage, duration and interruption flag; no
+        // question, answer, account, item IDs, provider payload or credentials.
+        timingLogger.notice(
+            "run=\(timing.runID, privacy: .public) milestone=\(milestone.rawValue, privacy: .public) elapsed_ms=\(elapsed) interrupted=\(timing.interrupted)"
+        )
+    }
+
+    private func observeRunTiming(_ next: DurableSessionSnapshot) {
+        guard var timing = runTiming, let turn = submittedTurn, timing.runID == turn.runID else { return }
+        switch next.connectionState {
+        case .backgrounded, .reconnecting, .unavailable:
+            if !timing.interrupted {
+                timing.interrupted = true
+                runTiming = timing
+            }
+        default:
+            break
+        }
+        guard let run = next.projection.runs[turn.runID] else { return }
+        let now = ContinuousClock().now
+        if !run.activities.isEmpty { markTiming(.firstActivity, at: now) }
+        if supportsCanonicalAnswerStream, runTiming?.elapsedMilliseconds[.firstStreamText] == nil {
+            // A message is attributed only via this Run's open-message set;
+            // new IDs in the global Thread alone may belong to another device.
+            let openIDs = next.projection.runtimeProjection["runs"]?[turn.runID]?["openMessages"]?
+                .arrayValue?.compactMap(\.stringValue) ?? []
+            timingMessageIDs.formUnion(openIDs)
+            if currentTurnProjectedMessages.contains(where: {
+                timingMessageIDs.contains($0.id) && $0.role == "assistant"
+                    && !Self.isGenericSavedAck($0.content)
+                    && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                markTiming(.firstStreamText, at: now)
+                markTiming(.firstAnswerText, at: now)
+            }
+        }
+        if run.isTerminal { markTiming(.terminal, at: now) }
+    }
+
+    private func recordHydratedTiming(answerID: String?) {
+        guard submittedRun != nil, !submittedTurnAwaitingProjection,
+              confirmedAnswerID == nil || confirmedAnswerID == answerID else { return }
+        let now = ContinuousClock().now
+        // Legacy or snapshot-only catch-up may have no attributable live
+        // TEXT_MESSAGE_CONTENT. Record answer readiness, not an invented delta.
+        markTiming(.firstAnswerText, at: now)
+        markTiming(.canonicalHydration, at: now)
+    }
+
+    func recordStructuredComponentsPresented(entryID: UUID, canonical: Bool) {
+        guard submittedTurn?.entryID == entryID, submittedRun != nil,
+              !submittedTurnAwaitingProjection else { return }
+        let now = ContinuousClock().now
+        markTiming(.firstStructuredComponent, at: now)
+        if canonical, runTiming?.elapsedMilliseconds[.canonicalHydration] != nil {
+            markTiming(.canonicalComponentsPresented, at: now)
         }
     }
 
@@ -731,6 +961,8 @@ final class DurableAskController {
                 }
             }
             do {
+                guard !Task.isCancelled, self.isActiveAccount, self.activeThreadID == expectedThreadID,
+                      self.lastResolvedAnswerKey == key else { return }
                 if let conversationID, !conversationID.isEmpty {
                     let response = try await self.api.send(Endpoints.askConversation(conversationID))
                     guard !Task.isCancelled, self.isActiveAccount, self.activeThreadID == expectedThreadID,
@@ -757,6 +989,7 @@ final class DurableAskController {
                             tripIntent: assistantMatch.tripIntent
                         )
                         self.answerResolutionError = nil
+                        self.recordHydratedTiming(answerID: assistantMatch.askSessionId ?? answerID)
                         await self.onConfirmedConversation?(response.conversationId, assistantMatch.askSessionId ?? answerID, response)
                         return
                     }
@@ -779,6 +1012,7 @@ final class DurableAskController {
                             tripIntent: item.tripIntent
                         )
                         self.answerResolutionError = nil
+                        self.recordHydratedTiming(answerID: item.askSessionId)
                         if let resolvedConvID = item.conversationId ?? conversationID {
                             await self.onConfirmedConversation?(resolvedConvID, item.askSessionId, nil)
                         }

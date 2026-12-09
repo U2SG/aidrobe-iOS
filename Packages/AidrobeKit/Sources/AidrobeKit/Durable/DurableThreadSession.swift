@@ -402,7 +402,8 @@ public actor DurableThreadSession {
         idempotencyKey: String = UUID().uuidString,
         includeConversationPrecondition: Bool = true,
         sendBothHeaderAndBodyPrecondition: Bool = false,
-        extraTrailingMessages: [JSONValue] = []
+        extraTrailingMessages: [JSONValue] = [],
+        initialConversationPrecondition: DomainPrecondition? = nil
     ) async throws -> AcceptedRunResponse {
         try requireNotInvalidated()
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -432,16 +433,26 @@ public actor DurableThreadSession {
 
         var ifMatchHeader: String?
         var execution: DurableExecutionOptions?
-        if includeConversationPrecondition,
-           let convRev = guardState.projection.domainCommit?.askConversationRevision {
-            ifMatchHeader = try DurableETag.format(revision: convRev.revision)
-            if sendBothHeaderAndBodyPrecondition {
-                let precondition = try DomainPrecondition(
-                    aggregateType: convRev.aggregateType,
-                    aggregateId: convRev.aggregateId,
-                    expectedRevision: convRev.revision
-                )
-                execution = DurableExecutionOptions(domainPreconditions: [precondition])
+        if includeConversationPrecondition {
+            if let convRev = guardState.projection.domainCommit?.askConversationRevision {
+                if let initialConversationPrecondition,
+                   initialConversationPrecondition.aggregateId.lowercased() != convRev.aggregateId.lowercased() {
+                    throw DurableError.invalidRequest("The selected conversation belongs to a different Durable Thread")
+                }
+                ifMatchHeader = try DurableETag.format(revision: convRev.revision)
+                if sendBothHeaderAndBodyPrecondition {
+                    let precondition = try DomainPrecondition(
+                        aggregateType: convRev.aggregateType,
+                        aggregateId: convRev.aggregateId,
+                        expectedRevision: convRev.revision
+                    )
+                    execution = DurableExecutionOptions(domainPreconditions: [precondition])
+                }
+            } else if let initialConversationPrecondition {
+                // A legacy Ask conversation has no Durable Thread projection yet.
+                // Carry its optimistic revision in the existing execution contract;
+                // the backend validates ownership/revision and binds it on commit.
+                execution = DurableExecutionOptions(domainPreconditions: [initialConversationPrecondition])
             }
         }
 

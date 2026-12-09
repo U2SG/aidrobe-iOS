@@ -1,0 +1,26 @@
+[
+  {
+    "attachments": [
+      {
+        "configurationName": "Canonical Live Stream",
+        "deviceId": "DE16E965-2525-44F5-B4B8-C1173A727F2C",
+        "deviceName": "iPhone 17",
+        "exportedFileName": "650350AB-2439-452E-8D0E-9AE701E3F738.png",
+        "isAssociatedWithFailure": false,
+        "suggestedHumanReadableName": "L03-canonical-answer-weather-and-garment_0_9EFAE7FC-2A85-43D5-8B5D-7B251FA4040D.png",
+        "timestamp": 1796701685.37
+      },
+      {
+        "configurationName": "Canonical Live Stream",
+        "deviceId": "DE16E965-2525-44F5-B4B8-C1173A727F2C",
+        "deviceName": "iPhone 17",
+        "exportedFileName": "06908D92-5103-42EF-B01A-171DBB727647.png",
+        "isAssociatedWithFailure": false,
+        "suggestedHumanReadableName": "L01R-recovered-original-question_0_064413B7-D48D-4CEF-9200-6A2D26321162.png",
+        "timestamp": 1796701682.109
+      }
+    ],
+    "testIdentifier": "RealDataSimulatorUITests/testLDurableCanonicalLiveStreamAndStructuredHydration()",
+    "testIdentifierURL": "test://com.apple.xcode/Aidrobe/AidrobeUITests/RealDataSimulatorUITests/testLDurableCanonicalLiveStreamAndStructuredHydration"
+  }
+]

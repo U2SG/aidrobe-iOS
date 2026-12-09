@@ -230,6 +230,73 @@ private func waitUntil(
         await streamControl.finish()
     }
 
+    @Test func initialLegacyConversationPreconditionUsesExecutionBodyWithoutIfMatch() async throws {
+        let gen = "00000000-0000-4000-8000-000000000088"
+        let scope = DurableThreadScope(
+            serverURLString: "https://api.aidrobe.test", accountId: "acc-legacy", threadId: "t-legacy"
+        )
+        let storage = InMemoryDurableThreadStore()
+        let http = MockDurableHTTPTransport { request in
+            switch request.url?.path {
+            case "/platform/v1/threads":
+                let body = """
+                {"thread_id":"t-legacy","product_code":"aidrobe","latest_seq_id":"0",
+                 "home_region":"local","status":"active","thread_generation":"\(gen)"}
+                """
+                return (201, ["Content-Type": "application/json"], Data(body.utf8))
+            case "/platform/v1/threads/t-legacy/runs":
+                let body = """
+                {"thread_id":"t-legacy","run_id":"legacy-followup","status":"accepted","accepted_seq_id":"1",
+                 "events_url":"/platform/v1/threads/t-legacy/events","snapshot_url":"/platform/v1/threads/t-legacy/snapshot",
+                 "protocol_version":"1.0","delivery_profile":"durable/1"}
+                """
+                return (202, ["Content-Type": "application/json"], Data(body.utf8))
+            default:
+                return (404, [:], Data())
+            }
+        }
+        let streamControl = StreamBox()
+        let streaming = MockDurableStreamingTransport { _, _ in
+            let stream = AsyncThrowingStream<Data, any Error> { cont in
+                Task { await streamControl.set(cont) }
+            }
+            return (200, durableSSEHeaders(generation: gen), stream)
+        }
+        let (api, _) = makeAPIClient(transport: http)
+        let session = DurableThreadSession(
+            scope: scope,
+            client: DurableAPIClient(api: api, streamingTransport: streaming),
+            storage: storage,
+            configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1)
+        )
+        let conversationID = "00000000-0000-4000-8000-000000000099"
+        let precondition = try DomainPrecondition(aggregateId: conversationID, expectedRevision: 3)
+
+        _ = try await session.createThread()
+        _ = try await session.sendAsk(
+            question: "沿用刚才保存的设计继续调整。",
+            runId: "legacy-followup",
+            idempotencyKey: "legacy-followup-key",
+            initialConversationPrecondition: precondition
+        )
+
+        let post = try #require((await http.requests).first {
+            $0.httpMethod == "POST" && $0.url?.path == "/platform/v1/threads/t-legacy/runs"
+        })
+        #expect(post.value(forHTTPHeaderField: "If-Match") == nil)
+        let data = try #require(post.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let execution = try #require(body["execution"] as? [String: Any])
+        let conditions = try #require(execution["domain_preconditions"] as? [[String: Any]])
+        #expect(conditions.count == 1)
+        #expect(conditions[0]["aggregate_type"] as? String == "ask_conversation")
+        #expect(conditions[0]["aggregate_id"] as? String == conversationID)
+        #expect(conditions[0]["expected_revision"] as? Int == 3)
+
+        await session.close()
+        await streamControl.finish()
+    }
+
     // 410 cursor_expired + thread_generation change -> installs snapshot, discards old pending intent & receipts, resubscribes from through_seq_id.
     @Test func handles410SnapshotResyncAndDiscardsOldGenerationState() async throws {
         let oldGen = "00000000-0000-4000-8000-000000000011"
@@ -687,8 +754,26 @@ private func waitUntil(
             configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1)
         )
 
+        let unrelated = try DomainPrecondition(aggregateId: "conv-unrelated", expectedRevision: 11)
         do {
-            _ = try await session.sendAsk(question: "沿用已保存的搭配。", runId: "edit-11", idempotencyKey: "k-412")
+            _ = try await session.sendAsk(
+                question: "不要发送到其他搭配。",
+                runId: "wrong-conversation",
+                initialConversationPrecondition: unrelated
+            )
+            Issue.record("Expected selected conversation mismatch")
+        } catch DurableError.invalidRequest(_) {
+            #expect((await http.requests).filter { $0.url?.path == "/platform/v1/threads/t-412/runs" }.isEmpty)
+        }
+
+        let olderSameConversation = try DomainPrecondition(aggregateId: "conv-1", expectedRevision: 10)
+        do {
+            _ = try await session.sendAsk(
+                question: "沿用已保存的搭配。",
+                runId: "edit-11",
+                idempotencyKey: "k-412",
+                initialConversationPrecondition: olderSameConversation
+            )
             Issue.record("Expected 412 preconditionMismatch")
         } catch let DurableError.preconditionMismatch(failure) {
             #expect(failure.code == "precondition_mismatch")

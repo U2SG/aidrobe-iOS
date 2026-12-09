@@ -981,6 +981,578 @@ final class RealDataSimulatorUITests: XCTestCase {
         try shot("K02-canonical-answer-weather-and-garment")
     }
 
+    /// Opt-in real-provider acceptance for the canonical-answer live path.
+    /// Unlike testK (history restore), this sends one new Ask through iOS and
+    /// verifies the same timeline question identity after post-terminal
+    /// hydration supplies native weather and garment components. The live
+    /// phase is captured if observable; the reducer integration test verifies
+    /// ordering deterministically without requiring an artificial UI dwell.
+    func testLDurableCanonicalLiveStreamAndStructuredHydration() async throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DURABLE_CANONICAL_LIVE_UI"] == "1")
+        continueAfterFailure = false
+
+        let expectedUser = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_USER_ID"])
+        let question = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_QUESTION"])
+        let itemID = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_ITEM_ID"])
+        let itemName = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_ITEM_NAME"])
+
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        XCTAssertEqual(installed["AIDROBE_API_BASE_URL"] as? String, "http://127.0.0.1:18081")
+        XCTAssertEqual((installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased(), expectedUser.lowercased())
+
+        try launch()
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 12))
+        try await Task.sleep(for: .seconds(2)) // Capabilities discovery must complete before choosing the Durable path.
+        let freshConversation = app.buttons["新对话"].firstMatch
+        if freshConversation.exists && freshConversation.isEnabled {
+            freshConversation.tap()
+            try await Task.sleep(for: .milliseconds(600))
+        }
+
+        input.tap()
+        input.typeText(question)
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let questionRow = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", question
+        )).firstMatch
+        XCTAssertTrue(questionRow.waitForExistence(timeout: 15))
+        let stableQuestionID = questionRow.identifier
+        let shouldRelaunch = env["AIDROBE_DURABLE_CANONICAL_RELAUNCH_UI"] == "1"
+        print("DURABLE_ACCEPTANCE_RUN_ROW_ID=\(stableQuestionID)")
+        if shouldRelaunch {
+            let commit = app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch
+            XCTAssertFalse(commit.exists, "Must terminate before the first domain commit is displayed")
+            print("DURABLE_ACCEPTANCE_TERMINATING_BEFORE_COMMIT")
+            app.terminate()
+            try launch()
+            tab("问问")
+            XCTAssertTrue(app.staticTexts.matching(identifier: stableQuestionID).firstMatch.waitForExistence(timeout: 25),
+                          "Relaunch must recover the original first-Ask Run row, even without a saved conversation")
+            try shot("L01R-recovered-original-question")
+        } else {
+            try shot("L01-canonical-live-question-submitted")
+        }
+
+        let liveMessage = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.liveMessage.")
+        ).firstMatch
+        let finalAnswer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        let weather = app.descendants(matching: .any)["ask.component.weather"].firstMatch
+        let garment = app.buttons["ask.durable.garment.\(itemID.lowercased())"].firstMatch
+        let confirmed = app.descendants(matching: .any)["ask.durable.domainCommit.confirmed"].firstMatch
+
+        // The canonical live message is rendered from Thread events. It must
+        // precede the conversation GET that hydrates structured Ask data.
+        let liveDeadline = Date().addingTimeInterval(90)
+        var sawLiveBeforeHydration = false
+        while Date() < liveDeadline {
+            if liveMessage.exists && !finalAnswer.exists && !weather.exists {
+                sawLiveBeforeHydration = true
+                try shot("L02-live-message-before-structured-hydration")
+                break
+            }
+            if finalAnswer.exists && weather.exists { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        // An actual provider may deliver RUN_FINISHED immediately after the
+        // last delta. Do not force a product delay to satisfy UI polling.
+        if !sawLiveBeforeHydration {
+            print("Live interval coalesced by UI polling; deterministic integration test covers stream-before-hydration.")
+        }
+
+        let settleDeadline = Date().addingTimeInterval(90)
+        var settled = false
+        while Date() < settleDeadline {
+            if confirmed.exists && finalAnswer.exists && weather.exists {
+                settled = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTAssertTrue(settled, "The completed Run must hydrate its canonical answer and structured components")
+        XCTAssertTrue(garment.waitForExistence(timeout: 5), "The verified wardrobe item must be rendered")
+        XCTAssertTrue(app.staticTexts.matching(identifier: stableQuestionID).firstMatch.exists)
+        XCTAssertEqual(app.staticTexts.matching(identifier: stableQuestionID).count, 1)
+        XCTAssertFalse(liveMessage.exists, "The final answer must not duplicate live prose")
+        XCTAssertNotEqual(finalAnswer.label.trimmingCharacters(in: .whitespacesAndNewlines), "已保存这条回答。")
+        // Real providers may select current conditions or the daily forecast.
+        // Resolve the exact answer through the original Run, never through
+        // "latest history" or a hard-coded forecast. Only the isolated dev
+        // API is permitted (asserted before launch).
+        let runPrefix = "ask.question."
+        XCTAssertTrue(stableQuestionID.hasPrefix(runPrefix))
+        let runID = String(stableQuestionID.dropFirst(runPrefix.count))
+        XCTAssertNotNil(UUID(uuidString: runID))
+        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:18081"))
+
+        func readObject(_ path: String) async throws -> [String: Any] {
+            var request = URLRequest(url: base.appending(path: path), timeoutInterval: 10)
+            request.setValue(expectedUser, forHTTPHeaderField: "X-User-Id")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, path)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        let run = try await readObject("platform/v1/runs/\(runID)")
+        XCTAssertEqual((run["run_id"] as? String)?.lowercased(), runID.lowercased())
+        XCTAssertEqual(run["status"] as? String, "completed")
+        XCTAssertEqual(run["outcome_code"] as? String, "committed")
+        let threadID = try XCTUnwrap(run["thread_id"] as? String)
+        let snapshot = try await readObject("platform/v1/threads/\(threadID)/snapshot")
+        let state = try XCTUnwrap(snapshot["state_projection"] as? [String: Any])
+        let aidrobe = try XCTUnwrap(state["aidrobe"] as? [String: Any])
+        let answerID = try XCTUnwrap(aidrobe["answer_id"] as? String)
+        XCTAssertEqual((aidrobe["item_ids"] as? [String])?.map { $0.lowercased() }, [itemID.lowercased()])
+        let durable = try XCTUnwrap(state["com.example.durable"] as? [String: Any])
+        let commit = try XCTUnwrap(durable["domain_commit"] as? [String: Any])
+        XCTAssertEqual(commit["status"] as? String, "confirmed")
+        let revisions = try XCTUnwrap(commit["domain_revisions"] as? [[String: Any]])
+        let conversationID = try XCTUnwrap(revisions.first {
+            $0["aggregate_type"] as? String == "ask_conversation"
+        }?["aggregate_id"] as? String)
+        let conversation = try await readObject("v1/ask/conversations/\(conversationID)")
+        let messages = try XCTUnwrap(conversation["messages"] as? [[String: Any]])
+        let answer = try XCTUnwrap(messages.first {
+            $0["role"] as? String == "assistant" && $0["ask_session_id"] as? String == answerID
+        })
+        XCTAssertEqual((answer["item_refs"] as? [String])?.map { $0.lowercased() }, [itemID.lowercased()])
+        let weatherContexts = try XCTUnwrap(answer["weather_contexts"] as? [[String: Any]])
+        let expectedWeather = try XCTUnwrap(weatherContexts.first)
+        let city = try XCTUnwrap(expectedWeather["location_name"] as? String)
+        let condition = try XCTUnwrap(expectedWeather["condition"] as? String)
+        let temperature = try XCTUnwrap(expectedWeather["temperature_c"] as? Double)
+        let rain = try XCTUnwrap(expectedWeather["rain_probability"] as? Double)
+        let kind = try XCTUnwrap(expectedWeather["kind"] as? String)
+        XCTAssertTrue(["current", "daily_forecast"].contains(kind))
+        XCTAssertTrue(city.contains("深圳"))
+        XCTAssertTrue(weather.label.contains(city))
+        XCTAssertTrue(weather.label.contains(condition))
+        XCTAssertTrue(weather.label.contains("\(Int(temperature.rounded()))°"))
+        XCTAssertTrue(weather.label.contains("降雨概率 \(Int((rain * 100).rounded()))%"))
+        print("DURABLE_ACCEPTANCE_CANONICAL_WEATHER=\(kind),\(condition),\(temperature),\(rain)")
+        XCTAssertTrue(garment.label.contains(itemName))
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.garment.")).count,
+            1,
+            "The canonical reference and the live projection must resolve to one native garment card"
+        )
+        try shot("L03-canonical-answer-weather-and-garment")
+    }
+
+    /// Exercises preference memory and conversation continuity through two
+    /// real Durable Runs, not just the legacy /v1/ask route.
+    func testMDurableMultiTurnPreferenceMemoryContinuity() async throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DURABLE_CANONICAL_LIVE_UI"] == "1")
+        continueAfterFailure = false
+
+        let expectedUser = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_USER_ID"])
+        let itemID = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_ITEM_ID"])
+        let itemName = try XCTUnwrap(env["AIDROBE_DURABLE_CANONICAL_LIVE_ITEM_NAME"])
+
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        XCTAssertEqual(installed["AIDROBE_API_BASE_URL"] as? String, "http://127.0.0.1:18081")
+        XCTAssertEqual((installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased(), expectedUser.lowercased())
+        let baseString = try XCTUnwrap(installed["AIDROBE_API_BASE_URL"] as? String)
+        let base = try XCTUnwrap(URL(string: baseString))
+
+        func getJSON(_ path: String) async throws -> [String: Any] {
+            var request = URLRequest(url: base.appending(path: path), timeoutInterval: 10)
+            request.setValue(expectedUser, forHTTPHeaderField: "X-User-Id")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, path)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        func committedConversationID(for runID: String) async throws -> (String, String) {
+            let run = try await getJSON("platform/v1/runs/\(runID)")
+            XCTAssertEqual((run["run_id"] as? String)?.lowercased(), runID.lowercased())
+            XCTAssertEqual(run["status"] as? String, "completed")
+            XCTAssertEqual(run["outcome_code"] as? String, "committed")
+            let threadID = try XCTUnwrap(run["thread_id"] as? String)
+            let snapshot = try await getJSON("platform/v1/threads/\(threadID)/snapshot")
+            let state = try XCTUnwrap(snapshot["state_projection"] as? [String: Any])
+            let durable = try XCTUnwrap(state["com.example.durable"] as? [String: Any])
+            let commit = try XCTUnwrap(durable["domain_commit"] as? [String: Any])
+            XCTAssertEqual(commit["status"] as? String, "confirmed")
+            let revisions = try XCTUnwrap(commit["domain_revisions"] as? [[String: Any]])
+            let conversationID = try XCTUnwrap(revisions.first {
+                $0["aggregate_type"] as? String == "ask_conversation"
+            }?["aggregate_id"] as? String)
+            return (threadID, conversationID)
+        }
+
+        func livePreferences() async throws -> [[String: Any]] {
+            let response = try await getJSON("v1/profile/memory")
+            let data = try XCTUnwrap(response["data"] as? [String: Any])
+            return try XCTUnwrap(data["preferences"] as? [[String: Any]])
+        }
+
+        try launch()
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 12))
+        try await Task.sleep(for: .seconds(2))
+        let freshConversation = app.buttons["新对话"].firstMatch
+        if freshConversation.exists && freshConversation.isEnabled {
+            freshConversation.tap()
+            try await Task.sleep(for: .milliseconds(600))
+        }
+
+        let before = try await livePreferences()
+        XCTAssertFalse(before.contains { ($0["display_text"] as? String)?.contains("红色") == true })
+
+        let firstQuestion = "我不喜欢红色，只推荐一件上衣。"
+        input.tap()
+        input.typeText(firstQuestion)
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let firstQuestionRow = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", firstQuestion
+        )).firstMatch
+        XCTAssertTrue(firstQuestionRow.waitForExistence(timeout: 15))
+        let firstRunID = String(firstQuestionRow.identifier.dropFirst("ask.question.".count))
+        XCTAssertNotNil(UUID(uuidString: firstRunID))
+        let firstAnswer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        XCTAssertTrue(firstAnswer.waitForExistence(timeout: 90))
+        let firstGarment = app.buttons["ask.durable.garment.\(itemID.lowercased())"].firstMatch
+        XCTAssertTrue(firstGarment.waitForExistence(timeout: 10), "The first turn should reference the verified white top")
+        XCTAssertTrue(firstGarment.label.contains(itemName))
+        try shot("M01-preference-remembered-first-turn")
+
+        let firstCommit = try await committedConversationID(for: firstRunID)
+        let afterRemember = try await livePreferences()
+        XCTAssertTrue(afterRemember.contains {
+            ($0["display_text"] as? String)?.contains("红色") == true
+        }, "The first Durable Run must persist the explicit negative colour preference")
+
+        let secondQuestion = "请忘记我不喜欢红色，再只推荐一件休闲上衣。"
+        input.tap()
+        input.typeText(secondQuestion)
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let secondQuestionRow = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", secondQuestion
+        )).firstMatch
+        XCTAssertTrue(secondQuestionRow.waitForExistence(timeout: 15))
+        let secondRunID = String(secondQuestionRow.identifier.dropFirst("ask.question.".count))
+        XCTAssertNotEqual(firstRunID, secondRunID)
+        let secondAnswer = app.staticTexts.matching(identifier: "ask.answer").element(boundBy: 1)
+        XCTAssertTrue(secondAnswer.waitForExistence(timeout: 90))
+        XCTAssertTrue(app.buttons.matching(
+            identifier: "ask.durable.garment.\(itemID.lowercased())"
+        ).firstMatch.waitForExistence(timeout: 10))
+        try shot("M02-preference-forgotten-second-turn")
+
+        let secondCommit = try await committedConversationID(for: secondRunID)
+        XCTAssertEqual(firstCommit.0, secondCommit.0, "Both business Runs must remain in one Durable Thread")
+        XCTAssertEqual(firstCommit.1, secondCommit.1, "Both turns must retain the same Ask conversation")
+        let conversation = try await getJSON("v1/ask/conversations/\(firstCommit.1)")
+        XCTAssertTrue(
+            conversation["design_brief"] == nil || conversation["design_brief"] is NSNull,
+            "An ordinary preference follow-up must not implicitly create a Designer Session"
+        )
+        let messages = try XCTUnwrap(conversation["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.count, 4)
+        XCTAssertEqual(messages.filter { $0["role"] as? String == "user" }.count, 2)
+        let assistantMessages = messages.filter { $0["role"] as? String == "assistant" }
+        XCTAssertEqual(assistantMessages.count, 2)
+        for message in assistantMessages {
+            let refs = try XCTUnwrap(message["item_refs"] as? [String])
+            XCTAssertEqual(refs.map { $0.lowercased() }, [itemID.lowercased()])
+        }
+
+        let afterForget = try await livePreferences()
+        XCTAssertFalse(afterForget.contains {
+            ($0["display_text"] as? String)?.contains("红色") == true
+        }, "The second Durable Run must soft-delete the preference the user asked to forget")
+        XCTAssertTrue(app.staticTexts.matching(identifier: firstQuestionRow.identifier).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(identifier: secondQuestionRow.identifier).firstMatch.exists)
+    }
+
+    /// Real UI continuity for a persisted Designer Session adopted by Durable AG-UI.
+    /// The first design turn starts from Today (legacy Ask with a base outfit); the
+    /// next two user turns must be distinct Durable Runs on one Thread/conversation.
+    func testNDurableDesignerSessionContinuityAcrossRuns() async throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_DURABLE_DESIGNER_LIVE_UI"] == "1")
+        continueAfterFailure = false
+
+        let expectedUser = try XCTUnwrap(env["AIDROBE_DURABLE_DESIGNER_LIVE_USER_ID"])
+        let itemID = try XCTUnwrap(env["AIDROBE_DURABLE_DESIGNER_LIVE_ITEM_ID"])
+        let itemName = try XCTUnwrap(env["AIDROBE_DURABLE_DESIGNER_LIVE_ITEM_NAME"])
+        let casualBottomID = try XCTUnwrap(env["AIDROBE_DURABLE_DESIGNER_LIVE_CASUAL_BOTTOM_ID"])
+        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:18081"))
+
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        XCTAssertEqual(installed["AIDROBE_API_BASE_URL"] as? String, base.absoluteString)
+        XCTAssertEqual((installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased(), expectedUser.lowercased())
+
+        func readObject(_ path: String) async throws -> [String: Any] {
+            var request = URLRequest(url: base.appending(path: path), timeoutInterval: 15)
+            request.setValue(expectedUser, forHTTPHeaderField: "X-User-Id")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, path)
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return root["data"] as? [String: Any] ?? root
+        }
+
+        func readArray(_ path: String) async throws -> [[String: Any]] {
+            var request = URLRequest(url: base.appending(path: path), timeoutInterval: 15)
+            request.setValue(expectedUser, forHTTPHeaderField: "X-User-Id")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, path)
+            let raw = try JSONSerialization.jsonObject(with: data)
+            if let rows = raw as? [[String: Any]] { return rows }
+            let root = try XCTUnwrap(raw as? [String: Any])
+            if let rows = root["items"] as? [[String: Any]] { return rows }
+            if let rows = root["data"] as? [[String: Any]] { return rows }
+            if let data = root["data"] as? [String: Any], let rows = data["items"] as? [[String: Any]] {
+                return rows
+            }
+            XCTFail("Ask history did not return an item list")
+            return []
+        }
+
+        func extractConversationID(from row: [String: Any]) -> String? {
+            row["conversation_id"] as? String ?? row["conversationId"] as? String
+        }
+
+        func historyConversation(for marker: String) async throws -> String {
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                let rows = try await readArray("v1/ask/history")
+                if let row = rows.first(where: {
+                    let question = $0["question"] as? String
+                        ?? $0["last_question"] as? String
+                        ?? $0["title"] as? String
+                        ?? ""
+                    return question.contains(marker)
+                }), let id = extractConversationID(from: row) {
+                    return id
+                }
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            throw NSError(domain: "DesignerSessionAcceptance", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "The initial legacy Ask conversation was not found in history"])
+        }
+
+        func waitForRun(_ runID: String) async throws -> [String: Any] {
+            let deadline = Date().addingTimeInterval(120)
+            var latest: [String: Any] = [:]
+            while Date() < deadline {
+                latest = try await readObject("platform/v1/runs/\(runID)")
+                let status = latest["status"] as? String ?? ""
+                if status == "completed" || status == "failed" || status == "interrupted" {
+                    return latest
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+            return latest
+        }
+
+        func committedRun(_ runID: String, expectedConversationID: String) async throws -> (String, Int) {
+            let run = try await waitForRun(runID)
+            XCTAssertEqual((run["run_id"] as? String)?.lowercased(), runID.lowercased())
+            XCTAssertEqual(run["status"] as? String, "completed")
+            XCTAssertEqual(run["outcome_code"] as? String, "committed")
+            let threadID = try XCTUnwrap(run["thread_id"] as? String)
+            let snapshot = try await readObject("platform/v1/threads/\(threadID)/snapshot")
+            let state = try XCTUnwrap(snapshot["state_projection"] as? [String: Any])
+            let durable = try XCTUnwrap(state["com.example.durable"] as? [String: Any])
+            let commit = try XCTUnwrap(durable["domain_commit"] as? [String: Any])
+            XCTAssertEqual(commit["status"] as? String, "confirmed")
+            let revisions = try XCTUnwrap(commit["domain_revisions"] as? [[String: Any]])
+            let conversationRevision = try XCTUnwrap(revisions.first {
+                $0["aggregate_type"] as? String == "ask_conversation"
+            })
+            XCTAssertEqual(conversationRevision["aggregate_id"] as? String, expectedConversationID)
+            return (threadID, try XCTUnwrap(conversationRevision["revision"] as? Int))
+        }
+
+        func assertDesignerBrief(_ conversationID: String) async throws -> (Int, Set<String>) {
+            let conversation = try await readObject("v1/ask/conversations/\(conversationID)")
+            let brief = try XCTUnwrap(conversation["design_brief"] as? [String: Any],
+                                      "The conversation must remain a Designer Session")
+            let revision = try XCTUnwrap(brief["revision"] as? Int)
+            let constraints = try XCTUnwrap(brief["constraints"] as? [String: Any])
+            let locked = Set((constraints["locked_item_ids"] as? [String] ?? []).map { $0.lowercased() })
+            XCTAssertTrue(locked.contains(itemID.lowercased()),
+                          "The explicitly locked white shirt must survive every Designer Session revision")
+            return (revision, locked)
+        }
+
+        // Live acceptance requires prepared synthetic fixtures. Do not mutate
+        // garment metadata to make a test pass; fail before sending if the
+        // supplied wardrobe cannot support the intended design.
+        let wardrobe = try await readObject("v1/wardrobe-items")
+        let wardrobeItems = try XCTUnwrap(wardrobe["items"] as? [[String: Any]])
+        let lockedTop = try XCTUnwrap(wardrobeItems.first {
+            ($0["item_id"] as? String)?.lowercased() == itemID.lowercased()
+        }, "The isolated test account must contain the seeded locked top")
+        XCTAssertEqual(lockedTop["category"] as? String, "top")
+        XCTAssertEqual(lockedTop["status"] as? String, "wearable")
+        XCTAssertTrue((lockedTop["season_tags"] as? [String] ?? []).contains("all_season"))
+        let casualBottom = try XCTUnwrap(wardrobeItems.first {
+            ($0["item_id"] as? String)?.lowercased() == casualBottomID.lowercased()
+        }, "The isolated test account must contain the seeded casual bottom")
+        XCTAssertEqual(casualBottom["category"] as? String, "bottom")
+        XCTAssertEqual(casualBottom["status"] as? String, "wearable")
+        XCTAssertEqual(casualBottom["formality_score"] as? Int, 30)
+        XCTAssertTrue((casualBottom["season_tags"] as? [String] ?? []).contains("all_season"))
+        let priorConversations = Set(try await readArray("v1/ask/history").compactMap { extractConversationID(from: $0) })
+        let recommendation = try await readObject("v1/recommendations/first-outfit")
+        let outfit = try XCTUnwrap(recommendation["first_outfit"] as? [String: Any],
+                                   "The isolated test wardrobe must contain a feasible top/bottom/shoes outfit")
+        let outfitItems = try XCTUnwrap(outfit["items"] as? [[String: Any]])
+        let outfitCategories = Set(outfitItems.compactMap { $0["category"] as? String })
+        XCTAssertEqual(outfitCategories, Set(["top", "bottom", "shoes"]))
+        XCTAssertTrue(outfitItems.contains {
+            let id = $0["item_id"] as? String ?? $0["itemId"] as? String ?? $0["id"] as? String ?? ""
+            return id.lowercased() == itemID.lowercased()
+        }, "The first outfit must contain the exact synthetic shirt under test")
+
+        let marker = "DESIGNER_CONTINUITY_\(UUID().uuidString.prefix(8))"
+        let firstQuestion = "以今天这套为基础，设计一版简洁通勤搭配。请锁定\(itemName)，后续所有调整都必须保留这件衣物。（\(marker)）"
+        let secondQuestion = "请把下装调整为原色直筒牛仔裤，白色运动鞋保持不变；保留已经锁定的\(itemName)，不要增加其他上衣或下装。"
+        let thirdQuestion = "继续保留\(itemName)、原色直筒牛仔裤和白色运动鞋，不再替换衣物；只优化这套穿着时的舒适度。"
+
+        func waitUntilEnabled(_ element: XCUIElement) -> Bool {
+            let ready = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "enabled == true"), object: element
+            )
+            return XCTWaiter.wait(for: [ready], timeout: 15) == .completed
+        }
+
+        try launch()
+        tab("今日")
+        let discuss = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "聊聊这套")).firstMatch
+        XCTAssertTrue(discuss.waitForExistence(timeout: 30), "Today must expose the seeded outfit's design entry")
+        show(discuss)
+        discuss.tap()
+
+        let input = app.descendants(matching: .any)["ask.message"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        input.typeText(firstQuestion)
+        let send = app.buttons["ask.send"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(send))
+        send.tap()
+
+        let firstQuestionRow = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", firstQuestion
+        )).firstMatch
+        XCTAssertTrue(firstQuestionRow.waitForExistence(timeout: 20))
+        let firstAnswer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        XCTAssertTrue(firstAnswer.waitForExistence(timeout: 120),
+                      "The first design turn must persist a canonical answer before Durable continuation")
+        let conversationID = try await historyConversation(for: marker)
+        let (initialRevision, initialLocks) = try await assertDesignerBrief(conversationID)
+        XCTAssertTrue(initialLocks.contains(itemID.lowercased()))
+
+        // The initial turn intentionally starts from a base outfit. Once it is
+        // saved, the next two submissions must switch to the Durable controller.
+        try await Task.sleep(for: .seconds(2))
+        func sendDurableTurn(_ question: String, screenshot: String, priorAnswers: Int) async throws
+            -> (String, String, Int) {
+            input.tap()
+            input.typeText(question)
+            XCTAssertTrue(waitUntilEnabled(send))
+            send.tap()
+            let row = app.staticTexts.matching(NSPredicate(
+                format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", question
+            )).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 20))
+            let runID = String(row.identifier.dropFirst("ask.question.".count))
+            XCTAssertNotNil(UUID(uuidString: runID), "A Durable question row must be keyed by its Run UUID")
+            let runResult = try await committedRun(runID, expectedConversationID: conversationID)
+            let briefResult = try await assertDesignerBrief(conversationID)
+            XCTAssertEqual(briefResult.0, runResult.1,
+                           "The committed Thread revision and Designer Session revision must agree")
+            XCTAssertGreaterThan(briefResult.0, initialRevision)
+            XCTAssertTrue(briefResult.1.contains(itemID.lowercased()))
+            let answers = app.staticTexts.matching(identifier: "ask.answer")
+            let presented = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "count >= %d", priorAnswers + 1), object: answers
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [presented], timeout: 30), .completed)
+            try shot(screenshot)
+            return (runID, runResult.0, briefResult.0)
+        }
+
+        let second = try await sendDurableTurn(secondQuestion, screenshot: "N01-designer-second-durable-run", priorAnswers: 1)
+        let third = try await sendDurableTurn(thirdQuestion, screenshot: "N02-designer-third-durable-run", priorAnswers: 2)
+        print("DESIGNER_CONTINUITY_CONVERSATION=\(conversationID)")
+        print("DESIGNER_CONTINUITY_THREAD=\(second.1)")
+        print("DESIGNER_CONTINUITY_RUNS=\(second.0),\(third.0)")
+        print("DESIGNER_CONTINUITY_REVISIONS=\(initialRevision),\(second.2),\(third.2)")
+        XCTAssertNotEqual(second.0, third.0, "Each user turn must receive its own Durable Run ID")
+        XCTAssertEqual(second.1, third.1, "Both Durable Runs must reuse one Thread")
+        XCTAssertGreaterThan(third.2, second.2, "The Designer Session revision must advance monotonically")
+
+        let finalConversation = try await readObject("v1/ask/conversations/\(conversationID)")
+        let conversationsAfter = Set(try await readArray("v1/ask/history").compactMap { extractConversationID(from: $0) })
+        XCTAssertEqual(conversationsAfter.subtracting(priorConversations), Set([conversationID]),
+                       "The three turns must create exactly one new Ask Conversation / Designer Session")
+        let messages = try XCTUnwrap(finalConversation["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.count, 6, "One initial design turn plus two Durable turns must remain in one conversation")
+        XCTAssertEqual(messages.filter { $0["role"] as? String == "user" }.count, 3)
+        let assistants = messages.filter { $0["role"] as? String == "assistant" }
+        XCTAssertEqual(assistants.count, 3)
+        let durableAssistants = Array(assistants.dropFirst())
+        XCTAssertEqual(durableAssistants.count, 2)
+        for message in durableAssistants {
+            let refs = try XCTUnwrap(message["item_refs"] as? [String])
+            XCTAssertEqual(refs.count, 3, "Each Durable design turn must persist a verified complete outfit")
+            XCTAssertTrue(refs.map { $0.lowercased() }.contains(itemID.lowercased()),
+                          "Every Durable design turn must retain the explicitly locked wardrobe item")
+            XCTAssertTrue(refs.map { $0.lowercased() }.contains(casualBottomID.lowercased()),
+                          "The explicitly requested casual bottom must persist across both Durable turns")
+            let snapshots = try XCTUnwrap(message["item_ref_snapshots"] as? [[String: Any]])
+            XCTAssertEqual(snapshots.count, 3, "Every cited item must have an authoritative garment snapshot")
+            let snapshotIDs = Set(snapshots.compactMap { $0["item_id"] as? String }.map { $0.lowercased() })
+            XCTAssertEqual(snapshotIDs, Set(refs.map { $0.lowercased() }))
+            let categories = Set(snapshots.compactMap { $0["category"] as? String })
+            XCTAssertEqual(categories, Set(["top", "bottom", "shoes"]))
+            let brief = try XCTUnwrap(message["design_brief"] as? [String: Any])
+            XCTAssertEqual(brief["needs_outfit_update"] as? Bool, false,
+                           "A completed Durable design turn must finish the requested outfit update")
+        }
+        let finalBrief = try XCTUnwrap(finalConversation["design_brief"] as? [String: Any])
+        XCTAssertEqual(finalBrief["needs_outfit_update"] as? Bool, false)
+        let finalConstraints = try XCTUnwrap(finalBrief["constraints"] as? [String: Any])
+        let finalLocks = (finalConstraints["locked_item_ids"] as? [String] ?? []).map { $0.lowercased() }
+        XCTAssertTrue(finalLocks.contains(itemID.lowercased()))
+        XCTAssertTrue(app.staticTexts.matching(identifier: firstQuestionRow.identifier).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(
+            format: "label == %@", secondQuestion
+        )).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(
+            format: "label == %@", thirdQuestion
+        )).firstMatch.exists)
+        try shot("N03-designer-session-final-continuity")
+    }
+
     /// Opt-in acceptance against the isolated provider-enabled stack. Fixtures
     /// are synthetic garments created via the real public import API.
     func testHDurableLiveGarmentFocusAndReceipt() throws {
