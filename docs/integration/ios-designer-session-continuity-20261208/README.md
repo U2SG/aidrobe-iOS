@@ -141,3 +141,44 @@ xcodebuild test-without-building -project Aidrobe.xcodeproj -scheme Walkthrough 
 - WALKTHROUGH_DIR（本机截图目录，可选）
 
 只在确认 Debug App 连向 127.0.0.1:18081 隔离服务且已准备全季适用上衣、正式度 30 的全季牛仔裤、白色运动鞋等合成衣物后启用。普通 CI 不运行付费 live UI。
+
+## 2026-12-09 · OpenAI Provider 真实 iOS 联合验收
+
+**结果：PASS · iPhone 17 Simulator · 97.05 秒**
+
+- Test：`RealDataSimulatorUITests.testNDurableDesignerSessionContinuityAcrossRuns`
+- Result bundle：`.build/ios-designer-openai-20261209.xcresult`
+- XCTest：1/1 Success；0 issue
+- iOS App → 隔离 API `127.0.0.1:18081` → Durable Worker → OpenAI Responses API，全链路使用 OpenAI Provider。
+
+真实后端证据：
+
+| 指标 | 结果 |
+| --- | --- |
+| Ask Conversation | `9d9f3867-8c3a-4f20-a81c-01b92f0ebff7` |
+| Durable Thread | `B1D9E811-EE24-4F4E-8E23-655FAA374131` |
+| Design revision | 1 → 2 → 3 |
+| 历史消息 | 6（3 user + 3 assistant） |
+| verified outfits | 3/3 |
+| Run 1 | `A6B95D2A-2CB5-4E27-9A4D-C85811FD9632` · completed / committed · 3 provider rounds · 11,503 tokens |
+| Run 2 | `87E8D957-1984-4E90-9BFA-8120BFAA8222` · completed / committed · 3 provider rounds · 12,341 tokens |
+
+三个 assistant 消息各有 3 个经过验证的衣物引用和 authoritative garment snapshots；锁定上衣、下装与鞋履跨轮保持，最终 `needs_outfit_update=false`。
+
+OpenAI UI 截图：
+- [第二轮 OpenAI Durable Run](O01-openai-second-durable-run.png)
+- [第三轮 OpenAI Durable Run](O02-openai-third-durable-run.png)
+- [OpenAI 最终 Designer Session](O03-openai-designer-session-final.png)
+
+## 2026-12-09 · Provider 实测结论
+
+使用同一组 3 件合成衣物和同样的两轮设计要求，底层 live Provider comparison：
+
+| Provider | Turn 1 | Turn 2 | 平均耗时 | 两轮 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen 3.8 Flash | 4.79 s | 6.63 s | 5.71 s | 21,996 |
+| OpenAI GPT-5.2 | 13.92 s | 13.46 s | 13.69 s | 20,920 |
+
+两者均为 2/2 完整穿搭验证通过，均保留锁定衣物并将 revision 推进至 3。OpenAI 的实际 iOS UI 联合验收也已通过。
+
+结论仅适用于当前测试提示、合成衣橱和模型版本：OpenAI 具备完整 Designer Session 的端到端能力，但本轮 Qwen 约快 2.4 倍、Token 数相近。价格估算另见 Backend 的 `OPENAI_DURABLE_LIVE_ACCEPTANCE_20261208.md`，不把单次样本外推为长期 SLA。
