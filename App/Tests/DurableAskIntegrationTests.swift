@@ -2086,7 +2086,7 @@ final class DurableAskIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testFirstAskProcessRelaunchBeforeDomainCommitResumesWithoutReposting() async throws {
+    func testFirstAskDesignerToolRoundRelaunchBeforeDomainCommitResumesWithoutReposting() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(
             path: "first-ask-recovery-\(UUID().uuidString)", directoryHint: .isDirectory
         )
@@ -2140,11 +2140,19 @@ final class DurableAskIntegrationTests: XCTestCase {
         let runID = try XCTUnwrap(controller1.submittedTurn?.runID)
         await stream1.push(seq: 1, threadId: threadID, runId: runID,
                            eventJSON: #"{"type":"RUN_STARTED","threadId":"\#(threadID)","runId":"\#(runID)","protocolVersion":"1.0"}"#)
+        // The backend publishes this stage while consulting the wardrobe and running the
+        // Designer tool loop. It is activity state on the existing Run, not a new request.
         await stream1.push(seq: 2, threadId: threadID, runId: runID,
-                           eventJSON: #"{"type":"TEXT_MESSAGE_START","messageId":"m-live","role":"assistant"}"#)
+                           eventJSON: #"{"type":"ACTIVITY_SNAPSHOT","activityType":"agent.progress","messageId":"\#(runID)/activity","content":{"stage":"consulting_wardrobe"}}"#)
         await stream1.push(seq: 3, threadId: threadID, runId: runID,
+                           eventJSON: #"{"type":"TEXT_MESSAGE_START","messageId":"m-live","role":"assistant"}"#)
+        await stream1.push(seq: 4, threadId: threadID, runId: runID,
                            eventJSON: #"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m-live","delta":"已经开始回答"}"#)
-        try await waitFor { controller1.snapshot?.appliedSeq == 3 }
+        try await waitFor { controller1.snapshot?.appliedSeq == 4 }
+        XCTAssertEqual(
+            controller1.snapshot?.projection.runtimeProjection["runs"]?[runID]?["activities"]?["\(runID)/activity"]?["content"]?["stage"]?.stringValue,
+            "consulting_wardrobe"
+        )
         XCTAssertNil(controller1.confirmedConversationID)
         let persisted = try await store1.loadActiveAsk(
             serverURL: scope.serverURL, accountId: scope.accountId, productCode: scope.productCode
@@ -2185,26 +2193,31 @@ final class DurableAskIntegrationTests: XCTestCase {
         await controller2.probeCapabilities()
         let restored = await controller2.restoreActiveSubmission()
         XCTAssertTrue(restored)
-        try await waitFor { controller2.connectionState == .live && controller2.snapshot?.appliedSeq == 3 }
+        try await waitFor { controller2.connectionState == .live && controller2.snapshot?.appliedSeq == 4 }
         XCTAssertEqual(controller2.activeThreadID, threadID)
         XCTAssertEqual(controller2.submittedTurn?.runID, runID)
         XCTAssertNil(controller2.runTiming, "Do not reconstruct monotonic metrics from a previous process")
         XCTAssertEqual(controller2.submittedTurn?.question, controller1.submittedTurn?.question)
         XCTAssertEqual(controller2.currentTurnProjectedMessages.last?.content, "已经开始回答")
+        XCTAssertEqual(
+            controller2.snapshot?.projection.runtimeProjection["runs"]?[runID]?["activities"]?["\(runID)/activity"]?["content"]?["stage"]?.stringValue,
+            "consulting_wardrobe",
+            "The in-flight Designer activity must survive process relaunch with its original Run identity."
+        )
         XCTAssertFalse(controller2.canSubmitQuestion)
         let requests = await stream2.requests
         XCTAssertEqual(requests.count, 1)
         let cursor = URLComponents(url: try XCTUnwrap(requests[0].url), resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "after_seq" })?.value
-        XCTAssertEqual(cursor, "3")
+        XCTAssertEqual(cursor, "4")
 
-        await stream2.push(seq: 4, threadId: threadID, runId: runID,
-                           eventJSON: #"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m-live","delta":"，继续完成。"}"#)
         await stream2.push(seq: 5, threadId: threadID, runId: runID,
-                           eventJSON: #"{"type":"TEXT_MESSAGE_END","messageId":"m-live"}"#)
+                           eventJSON: #"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m-live","delta":"，继续完成。"}"#)
         await stream2.push(seq: 6, threadId: threadID, runId: runID,
+                           eventJSON: #"{"type":"TEXT_MESSAGE_END","messageId":"m-live"}"#)
+        await stream2.push(seq: 7, threadId: threadID, runId: runID,
                            eventJSON: #"{"type":"RUN_FINISHED","threadId":"\#(threadID)","runId":"\#(runID)","outcome":{"type":"success"}}"#)
-        try await waitFor { controller2.snapshot?.appliedSeq == 6 }
+        try await waitFor { controller2.snapshot?.appliedSeq == 7 }
         XCTAssertEqual(controller2.currentTurnProjectedMessages.last?.content, "已经开始回答，继续完成。")
         XCTAssertEqual(controller2.submittedRun?.status, "completed")
         let postRequests = (await http.requests).filter { $0.httpMethod == "POST" }
