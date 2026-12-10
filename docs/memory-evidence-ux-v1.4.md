@@ -15,19 +15,19 @@ Each preference shows:
 
 - Positive, negative, and neutral preferences are grouped separately; neutral items are never presented as preferences the app will actively seek. Legacy `like`/`dislike` values are mapped to positive/negative so older records remain visible.
 - The server-authored preference sentence and scope.
-- Confidence bucket plus numeric score when available.
-- Evidence count, with explicit statements distinguished from behavioral observations.
-- Provenance: explicitly told, feedback-derived, or inferred from wear history.
-- Latest observation date, falling back to record creation date for legacy rows.
+- Evidence-strength bucket only. The numeric score is a bounded learner heuristic, not a calibrated probability, and is not displayed.
+- Evidence count, distinguishing explicit statements, feedback events, and history-derived observations.
+- Provenance: explicitly told, feedback-derived, or inferred from history records.
+- Latest record date, falling back to record creation date for legacy rows; it is not assumed to be a wear observation.
 - Expiry date, or a clear statement that explicit memories are retained until the user removes them.
 
 Legacy rows show unavailable evidence as unknown instead of fabricating a count or timestamp.
 
 ## User controls
 
-- **This is wrong:** calls the existing `mark-wrong` endpoint; the row is removed only after the server confirms the correction.
-- **Delete:** calls the existing delete endpoint; the row is removed only after the server confirms deletion.
-- **Forget all:** calls the existing collection delete endpoint and clears the list only after success.
+- **This is wrong:** calls the existing `mark-wrong` endpoint; the row is removed only after the server confirms the correction, and the backend blocks implicit behavioral relearning of that global key until memory is cleared or the user explicitly states it again. A later explicit statement lifts the prior correction block. Scoped memories are removed from their stated scope without blocking a broader global preference.
+- **Delete:** calls the existing delete endpoint; the row is removed only after the server confirms deletion. Fresh independent evidence may still relearn it after the normal threshold.
+- **Forget all:** calls the existing collection delete endpoint and clears current memories and prior correction restrictions only after success.
 - Per-row in-flight state prevents duplicate mutations.
 - A mutation revision prevents an older in-flight list read from restoring a row after a successful correction or deletion.
 

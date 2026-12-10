@@ -18,9 +18,18 @@ struct MemoryView: View {
                     Text("记住的偏好")
                         .font(.display(34, weight: .black, relativeTo: .largeTitle))
                         .foregroundStyle(Color.label)
-                    Text("衣然会根据你明确说过的话和反复出现的反馈调整搭配。每条记忆都可以查看依据、纠正或删除。")
+                    Text(
+                        "衣然会根据你明确说过的话和反复出现的反馈调整搭配。" +
+                        "全局偏好标记不准后，不会再仅凭行为重新推断；" +
+                        "场景记忆会从对应场景中移除。明确表达仍可重新建立。" +
+                        "删除只移除当前记录，新证据仍可能重新学习。"
+                    )
                         .font(.body)
                         .foregroundStyle(Color.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("依据强度表示支持这条记忆的证据程度，不代表它正确的概率。")
+                        .font(.caption)
+                        .foregroundStyle(Color.tertiaryLabel)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -61,7 +70,10 @@ struct MemoryView: View {
                 }
             }
         } message: {
-            Text("学到的偏好会全部清除，搭配会重新学习。衣物和穿着记录不受影响。")
+            Text(
+                "当前偏好和此前的纠正限制都会清除；之后只根据新证据重新学习。" +
+                "衣物和穿着记录不受影响。"
+            )
         }
     }
 
@@ -106,14 +118,14 @@ struct MemoryView: View {
                 Spacer(minLength: Spacing.tight)
                 Menu {
                     Button("这条不准", systemImage: "xmark.circle") {
-                        perform("已纠正，这条依据不再生效", id: entry.id) {
+                        perform(MemoryCopy.correctionSuccess(for: entry), id: entry.id) {
                             _ = try await app.api.send(Endpoints.markMemoryWrong(entry.id))
                             mutationRevision += 1
                             items?.removeAll { $0.id == entry.id }
                         }
                     }
                     Button("删除", systemImage: "trash", role: .destructive) {
-                        perform("已删除", id: entry.id) {
+                        perform("已删除，足够的新证据仍可能让它重新出现", id: entry.id) {
                             _ = try await app.api.send(Endpoints.forgetMemory(entry.id))
                             mutationRevision += 1
                             items?.removeAll { $0.id == entry.id }
@@ -137,7 +149,7 @@ struct MemoryView: View {
             }
 
             HStack(alignment: .top, spacing: Spacing.row) {
-                metadata("置信度", MemoryCopy.confidence(for: entry))
+                metadata("依据强度", MemoryCopy.evidenceStrength(for: entry))
                 metadata("证据", MemoryCopy.evidence(for: entry))
             }
             .padding(.top, 2)
@@ -231,46 +243,59 @@ enum MemoryCopy {
         item.displayText
     }
 
+    static func correctionSuccess(for item: Wire.MemoryItemResponse) -> String {
+        (item.scope?.additionalProperties.isEmpty ?? true)
+            ? "已纠正，不会再仅凭行为推断这项全局偏好"
+            : "已纠正，这条场景记忆已移除"
+    }
+
     static func scope(for item: Wire.MemoryItemResponse) -> String {
         item.scopeText.flatMap { $0.isEmpty ? nil : $0 } ?? "所有场合"
     }
 
-    static func confidence(for item: Wire.MemoryItemResponse) -> String {
-        let level = switch item.confidence {
+    static func evidenceStrength(for item: Wire.MemoryItemResponse) -> String {
+        switch item.confidence {
         case "high": "较强"
         case "medium": "中等"
         default: "初步"
         }
-        guard let score = item.confidenceScore, score.isFinite else { return level }
-        let percentage = Int((min(1, max(0, score)) * 100).rounded())
-        return "\(level) · \(percentage)%"
     }
 
     static func evidence(for item: Wire.MemoryItemResponse) -> String {
         guard let count = item.evidenceCount else { return "历史依据暂不可用" }
-        return item.source == "explicit" ? "\(count) 次明确表达" : "\(count) 次观察"
+        return switch item.source {
+        case "explicit": "\(count) 次明确表达"
+        case "feedback": "\(count) 次反馈"
+        case "inferred": "\(count) 条历史记录"
+        default: "\(count) 次记录"
+        }
     }
 
     static func provenance(for item: Wire.MemoryItemResponse) -> String {
         switch item.source {
         case "explicit": "你明确告诉过衣然"
         case "feedback": "来自你的反馈"
-        default: "从穿着习惯推断"
+        case "inferred": "从历史记录推断"
+        default: "来源暂不可用"
         }
     }
 
     static func observation(for item: Wire.MemoryItemResponse) -> String {
         if let date = item.lastObservedAt {
-            return "最近观察 " + date.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+            return "最近记录 " + date.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
         }
         let created = String(item.createdAt.prefix(10))
-        return Garment.day(created).map { "记录于 \($0)" } ?? "观察时间暂不可用"
+        return Garment.day(created).map { "记录于 \($0)" } ?? "记录时间暂不可用"
     }
 
     static func validity(for item: Wire.MemoryItemResponse) -> String {
         if let expiry = item.expiresAt {
             return "自动过期 " + expiry.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
         }
-        return item.source == "explicit" ? "长期保留 · 可随时删除" : "自动过期时间暂未记录"
+        return switch item.source {
+        case "explicit": "长期保留 · 可随时删除"
+        case "feedback", "inferred": "自动过期时间暂未记录"
+        default: "有效期暂不可用"
+        }
     }
 }

@@ -203,11 +203,15 @@ final class TodayReadinessTests: XCTestCase {
         """.utf8))
         XCTAssertEqual(MemoryCopy.sentence(for: current), "不喜欢红色")
         XCTAssertEqual(MemoryCopy.scope(for: current), "通勤")
-        XCTAssertEqual(MemoryCopy.confidence(for: current), "初步 · 32%")
-        XCTAssertEqual(MemoryCopy.evidence(for: current), "4 次观察")
+        XCTAssertEqual(
+            MemoryCopy.correctionSuccess(for: current),
+            "已纠正，不会再仅凭行为推断这项全局偏好"
+        )
+        XCTAssertEqual(MemoryCopy.evidenceStrength(for: current), "初步")
+        XCTAssertEqual(MemoryCopy.evidence(for: current), "4 次反馈")
         XCTAssertEqual(MemoryCopy.provenance(for: current), "来自你的反馈")
         XCTAssertEqual(MemoryCopy.polarityGroup(for: current), .negative)
-        XCTAssertTrue(MemoryCopy.observation(for: current).hasPrefix("最近观察 "))
+        XCTAssertTrue(MemoryCopy.observation(for: current).hasPrefix("最近记录 "))
         XCTAssertTrue(MemoryCopy.validity(for: current).hasPrefix("自动过期 "))
 
         let explicit = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
@@ -218,7 +222,7 @@ final class TodayReadinessTests: XCTestCase {
           "last_observed_at":"2026-12-10T08:00:00Z","created_at":"2026-12-10T08:00:00Z"
         }
         """.utf8))
-        XCTAssertEqual(MemoryCopy.confidence(for: explicit), "较强 · 80%")
+        XCTAssertEqual(MemoryCopy.evidenceStrength(for: explicit), "较强")
         XCTAssertEqual(MemoryCopy.evidence(for: explicit), "1 次明确表达")
         XCTAssertEqual(MemoryCopy.provenance(for: explicit), "你明确告诉过衣然")
         XCTAssertEqual(MemoryCopy.polarityGroup(for: explicit), .positive)
@@ -230,7 +234,7 @@ final class TodayReadinessTests: XCTestCase {
           "source":"explicit","confidence":"high","created_at":"2026-12-10T08:00:00Z"
         }
         """.utf8))
-        XCTAssertEqual(MemoryCopy.confidence(for: legacy), "较强")
+        XCTAssertEqual(MemoryCopy.evidenceStrength(for: legacy), "较强")
         XCTAssertEqual(MemoryCopy.evidence(for: legacy), "历史依据暂不可用")
         XCTAssertEqual(MemoryCopy.polarityGroup(for: legacy), .positive)
 
@@ -244,6 +248,41 @@ final class TodayReadinessTests: XCTestCase {
         XCTAssertEqual(MemoryCopy.polarityGroup(for: legacyDislike), .negative)
         XCTAssertTrue(MemoryCopy.observation(for: legacy).hasPrefix("记录于 "))
         XCTAssertEqual(MemoryCopy.validity(for: legacy), "长期保留 · 可随时删除")
+
+        let inferred = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000005",
+          "type":"style","label":"极简","display_text":"偏好极简风格","polarity":"positive",
+          "source":"inferred","confidence":"medium","confidence_score":0.42,"evidence_count":5,
+          "last_observed_at":"2026-12-10T08:00:00Z","created_at":"2026-12-10T08:00:00Z"
+        }
+        """.utf8))
+        XCTAssertEqual(MemoryCopy.evidenceStrength(for: inferred), "中等")
+        XCTAssertEqual(MemoryCopy.evidence(for: inferred), "5 条历史记录")
+        XCTAssertEqual(MemoryCopy.provenance(for: inferred), "从历史记录推断")
+
+        let scoped = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000007",
+          "type":"color","label":"红色","display_text":"工作场合避免红色","polarity":"negative",
+          "source":"explicit","confidence":"high","created_at":"2026-12-10T08:00:00Z",
+          "scope":{"scene":"commute"},"scope_text":"通勤"
+        }
+        """.utf8))
+        XCTAssertEqual(
+            MemoryCopy.correctionSuccess(for: scoped),
+            "已纠正，这条场景记忆已移除"
+        )
+
+        let unknown = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000006",
+          "type":"style","label":"未知","display_text":"已记录的偏好","polarity":"neutral",
+          "source":"other","confidence":"low","created_at":"2026-12-10T08:00:00Z"
+        }
+        """.utf8))
+        XCTAssertEqual(MemoryCopy.provenance(for: unknown), "来源暂不可用")
+        XCTAssertEqual(MemoryCopy.validity(for: unknown), "有效期暂不可用")
     }
 
 }
