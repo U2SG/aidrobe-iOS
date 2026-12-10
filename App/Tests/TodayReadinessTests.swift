@@ -266,7 +266,7 @@ final class TodayReadinessTests: XCTestCase {
           "id":"90000000-0000-0000-0000-000000000007",
           "type":"color","label":"红色","display_text":"工作场合避免红色","polarity":"negative",
           "source":"explicit","confidence":"high","created_at":"2026-12-10T08:00:00Z",
-          "scope":{"occasion":"work"},"scope_text":"工作场合"
+          "scope":{"scene":"commute"},"scope_text":"通勤"
         }
         """.utf8))
         XCTAssertEqual(
