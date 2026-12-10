@@ -269,8 +269,22 @@ private actor LostStylingResponse {
         """.utf8))
         #expect(scoped.scopeText == "通勤 · 工作日")
         #expect(scoped.expiresAt == JSONCoding.parseDate("2026-12-15T08:00:00Z"))
+
+        let evidence = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {\(base),"confidence_score":0.32,"evidence_count":4,
+         "last_observed_at":"2026-12-10T08:00:00Z"}
+        """.utf8))
+        #expect(evidence.confidenceScore == 0.32)
+        #expect(evidence.evidenceCount == 4)
+        #expect(evidence.lastObservedAt == JSONCoding.parseDate("2026-12-10T08:00:00Z"))
+
+        // A newer iOS client can still read a backend that has not shipped
+        // evidence metadata yet; absent fields remain optional.
         let legacy = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("{\(base)}".utf8))
         #expect(legacy.scopeText == nil)
         #expect(legacy.expiresAt == nil)
+        #expect(legacy.confidenceScore == nil)
+        #expect(legacy.evidenceCount == nil)
+        #expect(legacy.lastObservedAt == nil)
     }
 }

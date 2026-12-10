@@ -191,4 +191,47 @@ final class TodayReadinessTests: XCTestCase {
         XCTAssertEqual(wardrobe.phase, .loaded)
         XCTAssertEqual(wardrobe.items.map(\.itemId), items)
     }
+    func testMemoryCopyExplainsEvidenceAndSupportsLegacyBackendPayloads() throws {
+        let current = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000001",
+          "type":"style","label":"红色","display_text":"不喜欢红色","polarity":"negative",
+          "source":"feedback","confidence":"low","confidence_score":0.32,"evidence_count":4,
+          "last_observed_at":"2026-12-10T08:00:00Z","created_at":"2026-12-10T08:00:00Z",
+          "scope":{},"scope_text":"通勤","expires_at":"2026-12-24T08:00:00Z"
+        }
+        """.utf8))
+        XCTAssertEqual(MemoryCopy.sentence(for: current), "不喜欢红色")
+        XCTAssertEqual(MemoryCopy.scope(for: current), "通勤")
+        XCTAssertEqual(MemoryCopy.confidence(for: current), "初步 · 32%")
+        XCTAssertEqual(MemoryCopy.evidence(for: current), "4 次观察")
+        XCTAssertEqual(MemoryCopy.provenance(for: current), "来自你的反馈")
+        XCTAssertTrue(MemoryCopy.observation(for: current).hasPrefix("最近观察 "))
+        XCTAssertTrue(MemoryCopy.validity(for: current).hasPrefix("自动过期 "))
+
+        let explicit = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000003",
+          "type":"color","label":"蓝色","display_text":"喜欢蓝色","polarity":"positive",
+          "source":"explicit","confidence":"high","confidence_score":0.8,"evidence_count":1,
+          "last_observed_at":"2026-12-10T08:00:00Z","created_at":"2026-12-10T08:00:00Z"
+        }
+        """.utf8))
+        XCTAssertEqual(MemoryCopy.confidence(for: explicit), "较强 · 80%")
+        XCTAssertEqual(MemoryCopy.evidence(for: explicit), "1 次明确表达")
+        XCTAssertEqual(MemoryCopy.provenance(for: explicit), "你明确告诉过衣然")
+
+        let legacy = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000002",
+          "type":"color","label":"深色","display_text":"偏好深色","polarity":"positive",
+          "source":"explicit","confidence":"high","created_at":"2026-12-10T08:00:00Z"
+        }
+        """.utf8))
+        XCTAssertEqual(MemoryCopy.confidence(for: legacy), "较强")
+        XCTAssertEqual(MemoryCopy.evidence(for: legacy), "历史依据暂不可用")
+        XCTAssertTrue(MemoryCopy.observation(for: legacy).hasPrefix("记录于 "))
+        XCTAssertEqual(MemoryCopy.validity(for: legacy), "长期保留 · 可随时删除")
+    }
+
 }

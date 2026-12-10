@@ -1,0 +1,44 @@
+# Memory Evidence UX 1.4
+
+**Scope:** make learned wardrobe preferences understandable and correctable in the native iOS client.
+
+## Contract dependency
+
+- Backend contract source: `U2SG/aidrobe-BE@bfc56298c3d3bcffbe73837eecce212109feea99` (PR #243).
+- iOS snapshot is copied from the backend `docs/openapi.json`; generated `Wire.MemoryItemResponse` remains the only wire model.
+- `confidence_score`, `evidence_count`, and `last_observed_at` are optional in the generated client. This allows the iOS client to read older backend payloads before the backend stack is deployed.
+- `expires_at` remains optional. No client-side inference is made for unknown historical evidence.
+
+## Memory row
+
+Each preference shows:
+
+- The server-authored preference sentence and scope.
+- Confidence bucket plus numeric score when available.
+- Evidence count, with explicit statements distinguished from behavioral observations.
+- Provenance: explicitly told, feedback-derived, or inferred from wear history.
+- Latest observation date, falling back to record creation date for legacy rows.
+- Expiry date, or a clear statement that explicit memories are retained until the user removes them.
+
+Legacy rows show unavailable evidence as unknown instead of fabricating a count or timestamp.
+
+## User controls
+
+- **This is wrong:** calls the existing `mark-wrong` endpoint; the row is removed only after the server confirms the correction.
+- **Delete:** calls the existing delete endpoint; the row is removed only after the server confirms deletion.
+- **Forget all:** calls the existing collection delete endpoint and clears the list only after success.
+- Per-row in-flight state prevents duplicate mutations.
+- A mutation revision prevents an older in-flight list read from restoring a row after a successful correction or deletion.
+
+No new endpoint or client-side memory store is introduced.
+
+## Verification
+
+- `swift test` in `Packages/AidrobeKit`: 149 tests passed.
+- iOS simulator `AidrobeAppTests`: 25 tests passed on iPhone 17 / iOS 27.2.
+- OpenAPI contract comparison and normalized generator-input check passed.
+- The local screenshot walkthrough was not run because the local backend at `127.0.0.1:8000` was not running. The simulator build and app-hosted tests do not require that service.
+
+## Rollout order
+
+This iOS change is stacked on iOS PR #50 and pins the backend contract from Backend PR #243. Deploy the UI together with the backend dependency chain (#241 → #242 → #243); until then, optional decoding keeps older payloads readable.
