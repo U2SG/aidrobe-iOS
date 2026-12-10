@@ -226,13 +226,22 @@ final class TodayReadinessTests: XCTestCase {
         let legacy = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
         {
           "id":"90000000-0000-0000-0000-000000000002",
-          "type":"color","label":"深色","display_text":"偏好深色","polarity":"positive",
+          "type":"color","label":"深色","display_text":"偏好深色","polarity":"like",
           "source":"explicit","confidence":"high","created_at":"2026-12-10T08:00:00Z"
         }
         """.utf8))
         XCTAssertEqual(MemoryCopy.confidence(for: legacy), "较强")
         XCTAssertEqual(MemoryCopy.evidence(for: legacy), "历史依据暂不可用")
         XCTAssertEqual(MemoryCopy.polarityGroup(for: legacy), .positive)
+
+        let legacyDislike = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
+        {
+          "id":"90000000-0000-0000-0000-000000000004",
+          "type":"color","label":"红色","display_text":"不喜欢红色","polarity":"dislike",
+          "source":"feedback","confidence":"low","created_at":"2026-12-10T08:00:00Z"
+        }
+        """.utf8))
+        XCTAssertEqual(MemoryCopy.polarityGroup(for: legacyDislike), .negative)
         XCTAssertTrue(MemoryCopy.observation(for: legacy).hasPrefix("记录于 "))
         XCTAssertEqual(MemoryCopy.validity(for: legacy), "长期保留 · 可随时删除")
     }
