@@ -13,7 +13,7 @@
 
 Each preference shows:
 
-- Positive, negative, and neutral preferences are grouped separately; neutral items are never presented as preferences the app will actively seek.
+- Positive, negative, and neutral preferences are grouped separately; neutral items are never presented as preferences the app will actively seek. Legacy `like`/`dislike` values are mapped to positive/negative so older records remain visible.
 - The server-authored preference sentence and scope.
 - Confidence bucket plus numeric score when available.
 - Evidence count, with explicit statements distinguished from behavioral observations.

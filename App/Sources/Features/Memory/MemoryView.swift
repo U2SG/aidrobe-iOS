@@ -28,9 +28,9 @@ struct MemoryView: View {
                     if items.isEmpty {
                         empty
                     } else {
-                        section("会避开", items.filter { $0.polarity == "negative" })
-                        section("会多选", items.filter { $0.polarity == "positive" })
-                        section("暂不偏向", items.filter { $0.polarity == "neutral" })
+                        section("会避开", items.filter { MemoryCopy.polarityGroup(for: $0) == .negative })
+                        section("会多选", items.filter { MemoryCopy.polarityGroup(for: $0) == .positive })
+                        section("暂不偏向", items.filter { MemoryCopy.polarityGroup(for: $0) == .neutral })
                         Button("全部忘掉", role: .destructive) { confirmsClear = true }
                             .frame(minHeight: 44)
                     }
@@ -212,7 +212,21 @@ struct MemoryView: View {
     }
 }
 
+enum MemoryPolarityGroup: Equatable {
+    case positive
+    case negative
+    case neutral
+}
+
 enum MemoryCopy {
+    static func polarityGroup(for item: Wire.MemoryItemResponse) -> MemoryPolarityGroup {
+        switch item.polarity {
+        case "positive", "like": .positive
+        case "negative", "dislike": .negative
+        default: .neutral
+        }
+    }
+
     static func sentence(for item: Wire.MemoryItemResponse) -> String {
         item.displayText
     }

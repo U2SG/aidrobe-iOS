@@ -206,6 +206,7 @@ final class TodayReadinessTests: XCTestCase {
         XCTAssertEqual(MemoryCopy.confidence(for: current), "初步 · 32%")
         XCTAssertEqual(MemoryCopy.evidence(for: current), "4 次观察")
         XCTAssertEqual(MemoryCopy.provenance(for: current), "来自你的反馈")
+        XCTAssertEqual(MemoryCopy.polarityGroup(for: current), .negative)
         XCTAssertTrue(MemoryCopy.observation(for: current).hasPrefix("最近观察 "))
         XCTAssertTrue(MemoryCopy.validity(for: current).hasPrefix("自动过期 "))
 
@@ -220,6 +221,7 @@ final class TodayReadinessTests: XCTestCase {
         XCTAssertEqual(MemoryCopy.confidence(for: explicit), "较强 · 80%")
         XCTAssertEqual(MemoryCopy.evidence(for: explicit), "1 次明确表达")
         XCTAssertEqual(MemoryCopy.provenance(for: explicit), "你明确告诉过衣然")
+        XCTAssertEqual(MemoryCopy.polarityGroup(for: explicit), .positive)
 
         let legacy = try JSONCoding.decoder.decode(Wire.MemoryItemResponse.self, from: Data("""
         {
@@ -230,6 +232,7 @@ final class TodayReadinessTests: XCTestCase {
         """.utf8))
         XCTAssertEqual(MemoryCopy.confidence(for: legacy), "较强")
         XCTAssertEqual(MemoryCopy.evidence(for: legacy), "历史依据暂不可用")
+        XCTAssertEqual(MemoryCopy.polarityGroup(for: legacy), .positive)
         XCTAssertTrue(MemoryCopy.observation(for: legacy).hasPrefix("记录于 "))
         XCTAssertEqual(MemoryCopy.validity(for: legacy), "长期保留 · 可随时删除")
     }
