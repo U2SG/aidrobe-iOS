@@ -13,6 +13,7 @@
 
 Each preference shows:
 
+- Positive, negative, and neutral preferences are grouped separately; neutral items are never presented as preferences the app will actively seek.
 - The server-authored preference sentence and scope.
 - Confidence bucket plus numeric score when available.
 - Evidence count, with explicit statements distinguished from behavioral observations.

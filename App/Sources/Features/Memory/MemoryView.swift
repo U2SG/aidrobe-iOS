@@ -29,7 +29,8 @@ struct MemoryView: View {
                         empty
                     } else {
                         section("会避开", items.filter { $0.polarity == "negative" })
-                        section("会多选", items.filter { $0.polarity != "negative" })
+                        section("会多选", items.filter { $0.polarity == "positive" })
+                        section("暂不偏向", items.filter { $0.polarity == "neutral" })
                         Button("全部忘掉", role: .destructive) { confirmsClear = true }
                             .frame(minHeight: 44)
                     }
