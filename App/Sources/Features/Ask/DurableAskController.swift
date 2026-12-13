@@ -693,7 +693,7 @@ final class DurableAskController {
         _ question: String,
         initialConversationPrecondition: DomainPrecondition? = nil,
         textMaterials: [AskTextMaterial] = [],
-        referenceImage: AskImageMaterial? = nil,
+        referenceImages: [AskImageMaterial] = [],
         materialScope scopeCommand: AskMaterialScopeCommand? = nil
     ) async -> Bool {
         guard canSubmitQuestion else { return false }
@@ -738,17 +738,22 @@ final class DurableAskController {
             actionError = "当前服务暂不支持 Word 正文参考。"
             return false
         }
-        guard referenceImage == nil || capabilities?.supportsAskImageMaterials == true else {
+        guard referenceImages.isEmpty || capabilities?.supportsAskImageMaterials == true else {
             actionError = "当前服务暂不支持参考图片分析。"
+            return false
+        }
+        guard referenceImages.count <= 1 || capabilities?.supportsAskMultiImageMaterials == true else {
+            actionError = "当前服务暂不支持多图参考，请保留一张图片。"
             return false
         }
         do {
             try AskTextMaterial.validate(textMaterials)
-            guard textMaterials.count + (referenceImage == nil ? 0 : 1) <= AskTextMaterial.maxCount else {
+            try AskImageMaterial.validate(referenceImages)
+            guard textMaterials.count + referenceImages.count <= AskTextMaterial.maxCount else {
                 throw DurableError.invalidRequest("Too many reference materials")
             }
         } catch {
-            actionError = "文本素材超出限制。"
+            actionError = "素材超出限制或存在重复图片。"
             return false
         }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -784,7 +789,7 @@ final class DurableAskController {
             _ = try await currentSession.sendAsk(
                 question: trimmed, runId: runID,
                 initialConversationPrecondition: initialConversationPrecondition,
-                textMaterials: textMaterials, referenceImage: referenceImage, materialScope: scopeCommand
+                textMaterials: textMaterials, referenceImages: referenceImages, materialScope: scopeCommand
             )
             return isActiveAccount && submittedTurn?.runID == runID
         } catch DurableError.notFound {
@@ -822,7 +827,7 @@ final class DurableAskController {
                 _ = try await freshSession.sendAsk(
                     question: trimmed, runId: runID,
                     initialConversationPrecondition: initialConversationPrecondition,
-                    textMaterials: textMaterials, referenceImage: referenceImage, materialScope: scopeCommand
+                    textMaterials: textMaterials, referenceImages: referenceImages, materialScope: scopeCommand
                 )
                 return isActiveAccount && submittedTurn?.runID == runID
             } catch {

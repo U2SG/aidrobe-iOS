@@ -6,11 +6,16 @@ import UniformTypeIdentifiers
 /// A single, downsampled, metadata-free reference image. Never an import.
 public struct AskImageMaterial: Sendable, Equatable {
     public static let maxBytes = 96 * 1024
+    public static let maxCount = 2
+    public static let maxCombinedBytes = 144 * 1024
     public static let maxEdge = 1024
     public static let maxSourceBytes = 20 * 1024 * 1024
     public let jpeg: Data
 
-    public static func prepare(from original: Data) throws -> Self {
+    public static func prepare(from original: Data, byteLimit: Int = maxBytes) throws -> Self {
+        guard (1...maxBytes).contains(byteLimit) else {
+            throw DurableError.invalidRequest("Invalid reference image byte limit")
+        }
         guard !original.isEmpty, original.count <= maxSourceBytes,
               let source = CGImageSourceCreateWithData(original as CFData, [
                 kCGImageSourceShouldCache: false
@@ -36,10 +41,18 @@ public struct AskImageMaterial: Sendable, Equatable {
                 ] as CFDictionary)
                 guard CGImageDestinationFinalize(destination) else { continue }
                 let jpeg = output as Data
-                if !jpeg.isEmpty, jpeg.count <= maxBytes { return Self(jpeg: jpeg) }
+                if !jpeg.isEmpty, jpeg.count <= byteLimit { return Self(jpeg: jpeg) }
             }
         }
         throw DurableError.invalidRequest("Reference photo cannot fit the supported size")
+    }
+
+    public static func validate(_ images: [Self]) throws {
+        guard images.count <= maxCount,
+              images.reduce(0, { $0 + $1.jpeg.count }) <= maxCombinedBytes,
+              Set(images.map(\.jpeg)).count == images.count else {
+            throw DurableError.invalidRequest("Too many, duplicate, or oversized reference images")
+        }
     }
 
     private init(jpeg: Data) {

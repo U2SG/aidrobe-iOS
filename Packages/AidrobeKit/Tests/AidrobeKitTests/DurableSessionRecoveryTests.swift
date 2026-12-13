@@ -183,7 +183,8 @@ private func waitUntil(
         await streamControl.finish()
     }
 
-    @Test func lostMaterialAdmissionRetriesExactOriginalDocumentParts() async throws {
+    @Test(arguments: [false, true])
+    func lostMaterialAdmissionRetriesExactOriginalDocumentParts(multi: Bool) async throws {
         let gen = "00000000-0000-4000-8000-000000000012"
         let scope = DurableThreadScope(serverURLString: "https://api.aidrobe.test",
                                        accountId: "material-owner", threadId: "t-material")
@@ -206,6 +207,9 @@ private func waitUntil(
             pdfTextSource: AskPDFTextSource(totalPages: 3, textPages: [], ocrPages: [2])
         )
         let word = try AskTextMaterial(bytes: Data("Indoor dinner".utf8), mimeType: "text/plain", docxTextSource: true)
+        let documents = multi ? [material] : [material, word]
+        let images = multi ? [reference, try AskImageMaterial.prepare(from: referencePhotoFixture(alternate: true))]
+            : [reference]
         let gate = MaterialAdmissionGate()
         let http = MockDurableHTTPTransport { req in
             guard req.url?.path == "/platform/v1/threads/t-material/runs" else {
@@ -228,8 +232,8 @@ private func waitUntil(
                                           configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1))
         do {
             _ = try await session.sendAsk(question: "Use this invitation.", runId: "material-run",
-                                          idempotencyKey: "stable-material", textMaterials: [material, word],
-                                          referenceImage: reference,
+                                          idempotencyKey: "stable-material", textMaterials: documents,
+                                          referenceImages: images,
                                           materialScope: AskMaterialScopeCommand(mode: .retain, expectedSource: nil))
             Issue.record("Expected transport timeout")
         } catch DurableError.network {
@@ -238,8 +242,9 @@ private func waitUntil(
         let saved = try #require(try await storage.load(scope: scope))
         let intent = try #require(saved.pendingRunIntent)
         let content = try #require(intent.requestBody["input"]?["messages"]?.arrayValue?.last?["content"]?.arrayValue)
-        #expect(content == [.object(["type": .string("text"), "text": .string("Use this invitation.")]),
-                            material.contentPart, word.contentPart, reference.contentPart])
+        let expected: [JSONValue] = [.object(["type": .string("text"), "text": .string("Use this invitation.")])]
+            + documents.map(\.contentPart) + images.map(\.contentPart)
+        #expect(content == expected)
         #expect(intent.requestBody["input"]?["messages"]?.arrayValue?.first?["content"] == .string("Old question"))
         #expect(!String(decoding: try intent.requestBody.encodedData(), as: UTF8.self).contains("OLD_PRIVATE_BYTES"))
         #expect(intent.requestBody["input"]?["forwardedProps"]?["aidrobe_material_scope"] == .object([

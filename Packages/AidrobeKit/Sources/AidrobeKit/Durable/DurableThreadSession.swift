@@ -405,7 +405,7 @@ public actor DurableThreadSession {
         extraTrailingMessages: [JSONValue] = [],
         initialConversationPrecondition: DomainPrecondition? = nil,
         textMaterials: [AskTextMaterial] = [],
-        referenceImage: AskImageMaterial? = nil,
+        referenceImages: [AskImageMaterial] = [],
         materialScope: AskMaterialScopeCommand? = nil
     ) async throws -> AcceptedRunResponse {
         try requireNotInvalidated()
@@ -417,7 +417,8 @@ public actor DurableThreadSession {
         ensureSingleSubscription()
 
         try AskTextMaterial.validate(textMaterials)
-        guard textMaterials.count + (referenceImage == nil ? 0 : 1) <= AskTextMaterial.maxCount else {
+        try AskImageMaterial.validate(referenceImages)
+        guard textMaterials.count + referenceImages.count <= AskTextMaterial.maxCount else {
             throw DurableError.invalidRequest("Too many reference materials")
         }
         // The server owns history. Never resend old private image/document
@@ -431,7 +432,7 @@ public actor DurableThreadSession {
             return .object(fields)
         }
         messages.append(contentsOf: extraTrailingMessages)
-        let materialParts = textMaterials.map(\.contentPart) + (referenceImage.map { [$0.contentPart] } ?? [])
+        let materialParts = textMaterials.map(\.contentPart) + referenceImages.map(\.contentPart)
         if let materialScope {
             guard (materialScope.mode == .retain) == !materialParts.isEmpty else {
                 throw DurableError.invalidRequest("Retain requires new materials; reuse and clear require none")

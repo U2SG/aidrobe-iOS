@@ -34,7 +34,7 @@ struct AskView<Tools: View>: View {
     /// Photos attached to the next message; sending imports them.
     @State private var attachments: [AskAttachment] = []
     @State private var documentMaterials: [AskComposerDocument] = []
-    @State private var referenceImage: AskComposerReferenceImage?
+    @State private var referenceImages: [AskComposerReferenceImage] = []
     @State private var referencePickerItem: PhotosPickerItem?
     @State private var showsReferencePhotoPicker = false
     @State private var referencePickerGeneration: UUID?
@@ -238,7 +238,7 @@ struct AskView<Tools: View>: View {
         documentMaterials = []
         retainReferenceMaterials = false
         removeMaterialSource = nil
-        referenceImage = nil
+        referenceImages = []
         referencePickerItem = nil
         referencePickerGeneration = nil
         showsReferencePhotoPicker = false
@@ -720,7 +720,7 @@ struct AskView<Tools: View>: View {
         documentMaterials = []
         retainReferenceMaterials = false
         removeMaterialSource = nil
-        referenceImage = nil
+        referenceImages = []
         referencePickerItem = nil
         referencePickerGeneration = nil
         showsReferencePhotoPicker = false
@@ -869,18 +869,21 @@ struct AskView<Tools: View>: View {
                model.baseOutfit == nil, !model.usesInspiration, attachments.isEmpty {
                 retainedReferenceControls(durable)
             }
-            if let referenceImage {
+            ForEach(Array(referenceImages.enumerated()), id: \.element.id) { index, referenceImage in
                 HStack(spacing: Spacing.tight) {
                     if let preview = UIImage(data: referenceImage.material.jpeg) {
                         Image(uiImage: preview).resizable().scaledToFill()
                             .frame(width: 48, height: 48).clipShape(.rect(cornerRadius: 10))
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("参考图片").font(.subheadline.weight(.medium))
+                        Text("素材\(documentMaterials.count + index + 1) · 参考图片")
+                            .font(.subheadline.weight(.medium))
                         Text("用于本次穿搭分析，不导入衣橱").font(.caption).foregroundStyle(Color.secondaryLabel)
                     }
                     Spacer(minLength: 0)
-                    Button { self.referenceImage = nil } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { referenceImages.removeAll { $0.id == referenceImage.id } } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
                         .buttonStyle(.plain)
                         .disabled(documentReadToken != nil)
                         .accessibilityLabel("移除参考图片")
@@ -890,11 +893,11 @@ struct AskView<Tools: View>: View {
             if !documentMaterials.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: Spacing.tight) {
-                        ForEach(documentMaterials) { document in
+                        ForEach(Array(documentMaterials.enumerated()), id: \.element.id) { index, document in
                             HStack(spacing: 6) {
                                 Image(systemName: "doc.text")
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(document.name).lineLimit(1)
+                                    Text("素材\(index + 1) · \(document.name)").lineLimit(1)
                                     if let source = document.material.pdfTextSource {
                                         Text("\(source.ocrPages.isEmpty ? "文字层" : "文字 / OCR") · \(source.coveredPageCount)/\(source.totalPages) 页")
                                             .foregroundStyle(Color.secondaryLabel)
@@ -951,7 +954,7 @@ struct AskView<Tools: View>: View {
                     .buttonBorderShape(.circle)
                     .controlSize(.large)
                     .disabled(attachments.count >= Self.maxAttachments || model.isRestoring
-                              || !documentMaterials.isEmpty || referenceImage != nil || documentReadToken != nil)
+                              || !documentMaterials.isEmpty || !referenceImages.isEmpty || documentReadToken != nil)
                     .accessibilityLabel("从照片添加衣物")
                     .accessibilityIdentifier("ask.attachPhotos")
                     if durable?.capabilities?.supportsAskTextMaterials == true,
@@ -963,7 +966,7 @@ struct AskView<Tools: View>: View {
                                     referencePickerGeneration = app.accountDataGeneration
                                     showsReferencePhotoPicker = true
                                 } label: { Label("参考图片", systemImage: "photo") }
-                                    .disabled(referenceImage != nil || referenceMaterialCount >= AskTextMaterial.maxCount)
+                                    .disabled(referenceImages.count >= referenceImageLimit || referenceMaterialCount >= AskTextMaterial.maxCount)
                                 Button {
                                     documentPickerGeneration = app.accountDataGeneration
                                     showsDocumentPicker = true
@@ -1167,14 +1170,18 @@ struct AskView<Tools: View>: View {
     }
 
     private var referenceMaterialCount: Int {
-        documentMaterials.count + (referenceImage == nil ? 0 : 1)
+        documentMaterials.count + referenceImages.count
+    }
+
+    private var referenceImageLimit: Int {
+        durable?.capabilities?.supportsAskMultiImageMaterials == true ? AskImageMaterial.maxCount : 1
     }
 
     private func attachReferenceImage(_ item: PhotosPickerItem, token: UUID, generation: UUID) async {
         guard documentReadToken == token else { return }
         defer { if documentReadToken == token { documentReadToken = nil } }
         guard attachments.isEmpty, loadedAccountGeneration == generation,
-              app.accountDataGeneration == generation, referenceImage == nil,
+              app.accountDataGeneration == generation, referenceImages.count < referenceImageLimit,
               referenceMaterialCount < AskTextMaterial.maxCount,
               durable?.capabilities?.supportsAskImageMaterials == true else { return }
         materialError = nil
@@ -1183,15 +1190,21 @@ struct AskView<Tools: View>: View {
                 throw DurableError.invalidRequest("Unreadable photo")
             }
             guard documentReadToken == token, app.accountDataGeneration == generation else { return }
+            let limit = min(
+                AskImageMaterial.maxBytes,
+                AskImageMaterial.maxCombinedBytes - referenceImages.reduce(0) { $0 + $1.material.jpeg.count }
+            )
             let material = try await Task.detached(priority: .userInitiated) {
-                try AskImageMaterial.prepare(from: original)
+                try AskImageMaterial.prepare(from: original, byteLimit: limit)
             }.value
             guard documentReadToken == token, app.accountDataGeneration == generation,
-                  loadedAccountGeneration == generation, attachments.isEmpty, referenceImage == nil else { return }
-            referenceImage = AskComposerReferenceImage(material: material)
+                  loadedAccountGeneration == generation, attachments.isEmpty,
+                  referenceImages.count < referenceImageLimit else { return }
+            try AskImageMaterial.validate(referenceImages.map(\.material) + [material])
+            referenceImages.append(AskComposerReferenceImage(material: material))
         } catch {
             guard documentReadToken == token, app.accountDataGeneration == generation else { return }
-            materialError = "无法准备这张参考图片，请选择清晰的单张服饰照片。"
+            materialError = "无法准备参考图片，请选择清晰、不同的照片，或减少图片大小。"
         }
     }
 
@@ -1258,7 +1271,8 @@ struct AskView<Tools: View>: View {
         guard documentReadToken == nil else { return false }
         if referenceMaterialCount > 0 {
             return durable?.capabilities?.supportsAskTextMaterials == true
-                && (referenceImage == nil || durable?.capabilities?.supportsAskImageMaterials == true)
+                && (referenceImages.isEmpty || durable?.capabilities?.supportsAskImageMaterials == true)
+                && referenceImages.count <= referenceImageLimit
                 && durable?.canSubmitQuestion == true
                 && (model.designBrief == nil || durable?.capabilities?.supportsAskMaterialScope == true)
                 && model.baseOutfit == nil && !model.usesInspiration && model.canAsk
@@ -1292,7 +1306,8 @@ struct AskView<Tools: View>: View {
         guard durable?.hasUnsettledSubmission != true else { return }
         if referenceMaterialCount > 0 {
             guard let durable, durable.capabilities?.supportsAskTextMaterials == true,
-                  referenceImage == nil || durable.capabilities?.supportsAskImageMaterials == true,
+                  referenceImages.isEmpty || durable.capabilities?.supportsAskImageMaterials == true,
+                  referenceImages.count <= referenceImageLimit,
                   (model.designBrief == nil || durable.capabilities?.supportsAskMaterialScope == true),
                   model.baseOutfit == nil, !model.usesInspiration else {
                 materialError = "当前设计入口暂不支持参考素材。"
@@ -1314,8 +1329,8 @@ struct AskView<Tools: View>: View {
             let priorRunID = durable.submittedTurn?.runID
             let submittedDocuments = documentMaterials
             let submittedMaterials = submittedDocuments.map(\.material)
-            let submittedImage = referenceImage
-            if submittedDocuments.isEmpty && submittedImage == nil && scopeCommand == nil && draft == question {
+            let submittedImages = referenceImages
+            if submittedDocuments.isEmpty && submittedImages.isEmpty && scopeCommand == nil && draft == question {
                 draft = ""
             }
             isTyping = false
@@ -1332,7 +1347,7 @@ struct AskView<Tools: View>: View {
             Task {
                 let accepted = await durable.sendQuestion(
                     trimmed, initialConversationPrecondition: initialConversationPrecondition,
-                    textMaterials: submittedMaterials, referenceImage: submittedImage?.material,
+                    textMaterials: submittedMaterials, referenceImages: submittedImages.map(\.material),
                     materialScope: scopeCommand
                 )
                 // A persisted ambiguous admission can be retried with its
@@ -1342,13 +1357,14 @@ struct AskView<Tools: View>: View {
                     && durable.submittedTurn?.question == trimmed
                     && durable.snapshot?.hasPendingRunIntent == true
                 if (accepted || persistedPending)
-                    && (!submittedDocuments.isEmpty || submittedImage != nil || scopeCommand != nil),
+                    && (!submittedDocuments.isEmpty || !submittedImages.isEmpty || scopeCommand != nil),
                    app.accountDataGeneration == submissionGeneration, self.durable === durable {
                     let ids = Set(submittedDocuments.map(\.id))
                     documentMaterials.removeAll { ids.contains($0.id) }
-                    if referenceImage?.id == submittedImage?.id { referenceImage = nil }
+                    let imageIDs = Set(submittedImages.map(\.id))
+                    referenceImages.removeAll { imageIDs.contains($0.id) }
                     if draft == question { draft = "" }
-                    if !submittedDocuments.isEmpty || submittedImage != nil {
+                    if !submittedDocuments.isEmpty || !submittedImages.isEmpty {
                         retainReferenceMaterials = false
                         removeMaterialSource = nil
                     }

@@ -428,6 +428,36 @@ final class DurableAskIntegrationTests: XCTestCase {
                        "已准备 1 张参考图、1 份文本素材")
     }
 
+    func testTwoReferenceImageComparisonKeepsSourcesAndRejectsInventedSharedFacts() throws {
+        let json = #"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/reference_comparison":{"activityType":"aidrobe.ask_evidence","content":{
+            "stage":"reference_comparison","sources":[
+              {"number":2,"usable":true,"garment_count":2,"categories":["outerwear","bottom"],"palette":["navy","beige"],"styles":["classic"],"formality":"business"},
+              {"number":3,"usable":true,"garment_count":2,"categories":["top","bottom"],"palette":["white","navy"],"styles":["casual"],"formality":"casual"}],
+            "shared_palette":["navy"],"shared_styles":[],"formality_relation":"different"}},
+          "ask/activity/materials_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"materials_prepared","count":3,"image_count":2,"reused":true}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#
+        func details(_ payload: String) throws -> AskExecutionDetails {
+            let runtime = try JSONValue.parse(payload)
+            return try XCTUnwrap(AskExecutionDetails(
+                runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+            ))
+        }
+        let actual = try details(json)
+        let comparison = try XCTUnwrap(actual.rows.first { $0.id == "fact|reference_comparison" })
+        XCTAssertEqual(comparison.title, "比较参考图片")
+        XCTAssertTrue(comparison.status.contains("素材2：2 件服饰"))
+        XCTAssertTrue(comparison.status.contains("素材3：2 件服饰"))
+        XCTAssertTrue(comparison.status.contains("共同配色 藏蓝"))
+        XCTAssertEqual(actual.rows.first { $0.id == "fact|materials_prepared" }?.status,
+                       "已沿用 2 张参考图、1 份文本素材")
+        let bad = try details(json.replacingOccurrences(of: #""shared_palette":["navy"]"#,
+                                                         with: #""shared_palette":["red"]"#))
+        XCTAssertNil(bad.rows.first { $0.id == "fact|reference_comparison" })
+    }
+
     func testPDFMaterialEvidenceDisclosesIncompleteTextCoverage() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{

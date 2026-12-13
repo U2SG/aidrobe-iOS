@@ -21,10 +21,16 @@ import Testing
         """.utf8))
         try value.validate()
         #expect(value.sourceRunID == "source" && value.available)
+        let two = try JSONDecoder().decode(AskMaterialScopeSummary.self, from: Data("""
+        {"source_run_id":"source","available":true,"count":3,"image_count":2,"docx_text_count":1}
+        """.utf8))
+        try two.validate()
+        #expect(two.imageCount == 2)
         for json in [
             #"{"source_run_id":null,"available":true,"count":1}"#,
             #"{"source_run_id":"old","available":false,"count":2}"#,
             #"{"source_run_id":"old","available":true,"count":4}"#,
+            #"{"source_run_id":"old","available":true,"count":3,"image_count":3}"#,
             #"{"source_run_id":"old","available":true,"count":1,"pdf_text_count":1,"image_count":1}"#
         ] {
             let bad = try JSONDecoder().decode(AskMaterialScopeSummary.self, from: Data(json.utf8))

@@ -174,7 +174,7 @@ public struct AskMaterialScopeSummary: Decodable, Sendable, Equatable {
         let partial = pdfPartialCount ?? 0
         let ocr = pdfOCRCount ?? 0
         let word = docxTextCount ?? 0
-        guard (0...3).contains(count), (0...1).contains(images),
+        guard (0...3).contains(count), (0...2).contains(images),
               (0...count).contains(pdf), (0...pdf).contains(partial),
               (0...pdf).contains(ocr), (0...count).contains(word),
               images + pdf + word <= count,
@@ -599,6 +599,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
 
     public var supportsAskImageMaterials: Bool {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_image_materials/1")
+    }
+
+    public var supportsAskMultiImageMaterials: Bool {
+        supportsAskImageMaterials && capabilities.contains("aidrobe.ask_multi_image_materials/1")
     }
 
     public var supportsObserveImport: Bool {

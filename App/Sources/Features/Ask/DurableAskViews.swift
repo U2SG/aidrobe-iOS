@@ -568,7 +568,8 @@ struct AskExecutionDetails: Equatable {
         let categories = ["top": "上衣", "bottom": "下装", "outerwear": "外套", "dress": "连衣裙", "shoes": "鞋子"]
         let categoryOrder = ["top", "bottom", "outerwear", "dress", "shoes"]
         let stages: [(String, String?)] = [
-            ("image_observed", nil), ("materials_prepared", nil), ("context_prepared", nil), ("wardrobe_search", nil)
+            ("image_observed", nil), ("reference_comparison", nil),
+            ("materials_prepared", nil), ("context_prepared", nil), ("wardrobe_search", nil)
         ]
             + categoryOrder.map { ("wardrobe_search", Optional($0)) }
             + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked"].map { ($0, nil) }
@@ -608,10 +609,65 @@ struct AskExecutionDetails: Equatable {
                 if !styles.isEmpty { facts.append("风格 " + styles.joined(separator: "、")) }
                 facts.append("不代表衣橱中已有这些单品")
                 return Row(id: id, title: "观察参考图片", status: facts.joined(separator: "；"))
+            case "reference_comparison":
+                guard let sources = content["sources"]?.arrayValue, sources.count == 2 else { return nil }
+                let palette = [
+                    "black": "黑", "white": "白", "gray": "灰", "navy": "藏蓝", "blue": "蓝", "beige": "米色",
+                    "brown": "棕", "green": "绿", "red": "红", "pink": "粉", "purple": "紫",
+                    "yellow": "黄", "orange": "橙", "multicolor": "多色", "unknown": "色彩未确定"
+                ]
+                let sourceCategories = categories.merging(
+                    ["accessory": "配饰", "other": "其他服饰", "unknown": "类别未确定"], uniquingKeysWith: { a, _ in a }
+                )
+                let style = [
+                    "minimal": "简约", "classic": "经典", "formal": "正式", "professional": "通勤",
+                    "casual": "休闲", "sporty": "运动", "street": "街头", "elegant": "优雅",
+                    "vintage": "复古", "soft": "柔和", "tailored": "利落", "layered": "叠穿"
+                ]
+                let formality = [
+                    "sport": "运动", "casual": "休闲", "smart_casual": "商务休闲",
+                    "business": "商务", "formal": "正式", "unknown": "未确定"
+                ]
+                var descriptions: [String] = []
+                var numbers: [Int] = []
+                var sourceColors: [Set<String>] = []
+                var sourceStyles: [Set<String>] = []
+                var sourceFormality: [String] = []
+                for source in sources {
+                    guard source["usable"]?.boolValue == true,
+                          let number = source["number"]?.intValue, (1...3).contains(number),
+                          let count = source["garment_count"]?.intValue, (1...8).contains(count),
+                          let slots = labels(source["categories"], sourceCategories),
+                          !slots.isEmpty, slots.count <= count,
+                          let colors = labels(source["palette"], palette), colors.count <= 5,
+                          let styles = labels(source["styles"], style), styles.count <= 5,
+                          let formalityCode = source["formality"]?.stringValue,
+                          let formalityLabel = formality[formalityCode] else { return nil }
+                    numbers.append(number)
+                    sourceColors.append(Set(colors))
+                    sourceStyles.append(Set(styles))
+                    sourceFormality.append(formalityCode)
+                    var facts = ["素材\(number)：\(count) 件服饰（\(slots.joined(separator: "、"))）", formalityLabel]
+                    if !colors.isEmpty { facts.append("配色 " + colors.joined(separator: "、")) }
+                    if !styles.isEmpty { facts.append("风格 " + styles.joined(separator: "、")) }
+                    descriptions.append(facts.joined(separator: "，"))
+                }
+                let relation = sourceFormality.contains("unknown") ? "unknown" :
+                    (sourceFormality[0] == sourceFormality[1] ? "same" : "different")
+                guard numbers[0] < numbers[1],
+                      let sharedColors = labels(content["shared_palette"], palette),
+                      let sharedStyles = labels(content["shared_styles"], style),
+                      Set(sharedColors) == sourceColors[0].intersection(sourceColors[1]).subtracting(["色彩未确定"]),
+                      Set(sharedStyles) == sourceStyles[0].intersection(sourceStyles[1]),
+                      content["formality_relation"]?.stringValue == relation else { return nil }
+                if !sharedColors.isEmpty { descriptions.append("共同配色 " + sharedColors.joined(separator: "、")) }
+                if !sharedStyles.isEmpty { descriptions.append("共同风格 " + sharedStyles.joined(separator: "、")) }
+                descriptions.append("模型观察，不代表实际拥有的衣物")
+                return Row(id: id, title: "比较参考图片", status: descriptions.joined(separator: "；"))
             case "materials_prepared":
                 guard let count = content["count"]?.intValue, (1...3).contains(count) else { return nil }
                 let images = content["image_count"]?.intValue ?? 0
-                guard (0...1).contains(images), images <= count else { return nil }
+                guard (0...2).contains(images), images <= count else { return nil }
                 let textCount = count - images
                 let word = content["docx_text_count"]?.intValue ?? 0
                 guard (0...textCount).contains(word),
