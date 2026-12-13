@@ -280,6 +280,17 @@ struct AskView<Tools: View>: View {
         let provisional = durable?.provisionalEntry(
             canonicalEntryID: presentation.answerEntryID, garments: presentation.pendingGarments
         )
+        let executionDetails = durable.flatMap { controller in
+            AskExecutionDetails(
+                runs: controller.runs,
+                requestedRunID: controller.submittedTurn?.runID ?? controller.historyProcessRunID,
+                awaitingRequestedRun: controller.hasUnsettledSubmission && controller.submittedRun == nil,
+                isLiveSubmission: controller.submittedTurn != nil
+            )
+        }
+        let executionEntryID = provisional?.id ?? (
+            durable?.submittedTurnAwaitingProjection == true ? nil : presentation.answerEntryID
+        )
         let destination = presentation.destination(for: durable?.focusedGarmentID)
         let questionCrossingY = topInset + 24
         let focusRequest = durable.flatMap { controller in
@@ -337,6 +348,7 @@ struct AskView<Tools: View>: View {
                                     ? (durable?.submittedTurnAwaitingProjection == true ? [] : presentation.pendingGarments)
                                     : presentation.garments(for: entry),
                                 isDurableAnswer: presentation.answerEntryID == entry.id || provisional?.id == entry.id,
+                                executionDetails: executionEntryID == entry.id ? executionDetails : nil,
                                 focusedGarmentID: destination == .answer(entry.id)
                                     || (provisional?.id == entry.id && destination == .pending) ? durable?.focusedGarmentID : nil,
                                 isProvisional: provisional?.id == entry.id,
@@ -384,8 +396,10 @@ struct AskView<Tools: View>: View {
                         if durable.submittedTurn == nil {
                             durablePendingAnswerArea(durable, presentation: presentation)
                         }
-                        durableStatusArea(durable)
-                            .id(AskScrollTarget.assistantFeedback)
+                        durableStatusArea(
+                            durable, executionDetails: executionEntryID == nil ? executionDetails : nil
+                        )
+                        .id(AskScrollTarget.assistantFeedback)
                     }
                     if model.shoppingSource != nil {
                         Button("看看要不要买", systemImage: "bag") {
@@ -928,7 +942,9 @@ struct AskView<Tools: View>: View {
     }
 
     @ViewBuilder
-    private func durableStatusArea(_ durable: DurableAskController) -> some View {
+    private func durableStatusArea(
+        _ durable: DurableAskController, executionDetails: AskExecutionDetails?
+    ) -> some View {
         let feedback = AskAssistantFeedback(
             runs: durable.runs,
             requestedRunID: durable.submittedTurn?.runID,
@@ -944,6 +960,10 @@ struct AskView<Tools: View>: View {
             AskAssistantFeedbackRow(feedback: feedback, onCancel: { runID in
                 Task { await durable.cancelRun(runID) }
             })
+            if let details = executionDetails {
+                AskExecutionDetailsView(details: details)
+                    .id(details.runID)
+            }
             DurableConnectionBanner(
                 state: durable.connectionState,
                 hasPendingIntent: showPendingRetry && durable.snapshot?.hasPendingRunIntent == true,
@@ -1824,6 +1844,7 @@ private struct AskEntryView: View {
     let model: AskModel
     let garments: [AskGarment]
     var isDurableAnswer = false
+    var executionDetails: AskExecutionDetails? = nil
     var focusedGarmentID: String? = nil
     var isProvisional = false
     var isResolving = false
@@ -1839,6 +1860,10 @@ private struct AskEntryView: View {
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Color.label)
                 .accessibilityIdentifier("ask.question.\(entry.id)")
+            if let executionDetails {
+                AskExecutionDetailsView(details: executionDetails)
+                    .id(executionDetails.runID)
+            }
             switch entry.state {
             case .asking:
                 HStack(spacing: Spacing.tight) {

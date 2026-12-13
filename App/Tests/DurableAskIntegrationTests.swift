@@ -312,6 +312,263 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertEqual(feedback.title, "正在停止…")
     }
 
+    func testExecutionDetailsOnlyExposePublicAskStatusesAndNotInternalPayloads() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{
+          "ask":{"status":"running","activities":{"progress":{"activityType":"agent.progress","content":{"stage":"consulting_wardrobe","private":"private activity payload"}}},
+            "subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask","description":"private plan"}},
+            "tools":{"focus":{"toolCallName":"ui.focus_garment_slot","args":"private arguments","status":"pending"},
+                     "internal":{"toolCallName":"private provider tool","args":"private arguments","status":"completed"}},
+            "interrupts":{},"error":{"message":"private failure"}},
+          "child":{"status":"running","parentRunId":"ask","subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}
+        }}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(projection.runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertEqual(details.runID, "ask")
+        XCTAssertEqual(details.rows.map(\.title), ["本次请求", "当前阶段", "搭配建议", "定位推荐衣物"])
+        XCTAssertEqual(details.rows.map(\.status), ["处理中", "查看衣橱", "处理中", "等待设备确认"])
+        XCTAssertFalse(details.rows.map(\.title).joined().contains("private"))
+        XCTAssertFalse(details.rows.map(\.status).joined().contains("private"))
+    }
+
+    func testExecutionDetailsRetainRecordedStagesAndCommittedDesignScope() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/preparing":{"activityType":"agent.progress","content":{"stage":"preparing"}},
+          "ask/activity/consulting_wardrobe":{"activityType":"agent.progress","content":{"stage":"consulting_wardrobe"}},
+          "ask/activity/generating_narrative":{"activityType":"agent.progress","content":{"stage":"generating_narrative"}},
+          "ask/activity/design_scope":{"activityType":"aidrobe.ask_plan","content":{"stage":"scope_committed","mode":"local_adjustment","target_slots":["shoes"],"preserved_slots":["top","bottom"],"locked_slots":["top"],"private":"secret"}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime)
+        let runs = Array(projection.runs.values)
+        let details = try XCTUnwrap(AskExecutionDetails(runs: runs, requestedRunID: "ask"))
+        XCTAssertTrue(details.isActive)
+        XCTAssertFalse(details.initiallyExpanded, "History replay must remain collapsed even while running events are applied")
+        let live = try XCTUnwrap(AskExecutionDetails(runs: runs, requestedRunID: "ask", isLiveSubmission: true))
+        XCTAssertTrue(live.initiallyExpanded)
+        XCTAssertEqual(details.summary, "局部调整")
+        XCTAssertEqual(details.rows.filter { $0.id.hasPrefix("stage|") }.map(\.title),
+                       ["准备本次请求", "查看衣橱", "整理建议"])
+        XCTAssertEqual(details.rows.filter { $0.id.hasPrefix("stage|") }.map(\.status),
+                       ["已进行", "已进行", "进行中"])
+        XCTAssertEqual(details.rows.first { $0.id == "targets" }?.status, "鞋子")
+        XCTAssertEqual(details.rows.first { $0.id == "preserved" }?.status, "上衣、下装")
+        XCTAssertEqual(details.rows.first { $0.id == "locked" }?.status, "上衣")
+        XCTAssertFalse(details.rows.map(\.status).joined().contains("secret"))
+        XCTAssertEqual(AskAssistantFeedback(runs: runs, requestedRunID: "ask").title, "正在整理建议…")
+
+        let restored = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"completed","activities":{
+          "ask/activity/preparing":{"activityType":"agent.progress","content":{"stage":"preparing"}},
+          "ask/activity/consulting_wardrobe":{"activityType":"agent.progress","content":{"stage":"consulting_wardrobe"}},
+          "ask/activity/completed":{"activityType":"agent.progress","content":{"stage":"completed"}},
+          "ask/activity/design_scope":{"activityType":"aidrobe.ask_plan","content":{"stage":"scope_committed","mode":"local_adjustment","target_slots":["shoes"],"preserved_slots":[],"locked_slots":[]}}
+        },"subagents":{"decision":{"type":"SUBAGENT_FINISHED","name":"aidrobe.ask"}}}}}
+        """#)
+        let historical = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: restored).runs.values), requestedRunID: nil
+        ))
+        XCTAssertFalse(historical.isActive)
+        XCTAssertFalse(historical.initiallyExpanded)
+        XCTAssertEqual(historical.rows.filter { $0.id.hasPrefix("stage|") }.map(\.title),
+                       ["准备本次请求", "查看衣橱"])
+        XCTAssertFalse(historical.rows.contains { $0.title == "整理建议" })
+        XCTAssertEqual(historical.rows.first { $0.id == "targets" }?.status, "鞋子")
+    }
+
+    func testExecutionDetailsUseRecordedDecisionEvidenceWithoutInventingSuccess() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/design_scope_planned":{"activityType":"aidrobe.ask_plan","content":{"stage":"scope_planned","mode":"local_adjustment","target_slots":["shoes"],"preserved_slots":["top"],"locked_slots":[]}},
+          "ask/activity/context_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"context_prepared","count":29,"preference_count":3,"has_history":true}},
+          "ask/activity/wardrobe_search":{"activityType":"aidrobe.ask_evidence","content":{"stage":"wardrobe_search","count":4,"filters":["category","fit","preference"],"private":"secret"}},
+          "ask/activity/wardrobe_search/top":{"activityType":"aidrobe.ask_evidence","content":{"stage":"wardrobe_search","category":"top","count":3,"filters":["category","fit"]}},
+          "ask/activity/wardrobe_search/shoes":{"activityType":"aidrobe.ask_evidence","content":{"stage":"wardrobe_search","category":"shoes","count":1,"filters":["category","fit"]}},
+          "ask/activity/weather_read":{"activityType":"aidrobe.ask_evidence","content":{"stage":"weather_read","kind":"forecast"}},
+          "ask/activity/candidate_rejected":{"activityType":"aidrobe.ask_evidence","content":{"stage":"candidate_rejected","reason":"weather"}},
+          "ask/activity/candidate_validated":{"activityType":"aidrobe.ask_evidence","content":{"stage":"candidate_validated","count":4,"criteria":["wearable","completeness","weather"]}},
+          "ask/activity/reply_checked":{"activityType":"aidrobe.ask_evidence","content":{"stage":"reply_checked","count":4,"criteria":["unknown"]}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertEqual(details.rows.first { $0.id == "scope" }?.title, "搭配计划")
+        XCTAssertEqual(details.rows.first { $0.id == "preserved" }?.title, "计划保留单品")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|context_prepared" }?.status,
+                       "本次上下文：29 件衣物资料、3 条偏好线索、此前对话")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|wardrobe_search" }?.status,
+                       "最近一次检索找到 4 件候选单品，参考类别、合身状态、已有偏好")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|wardrobe_search/top" }?.title, "检索上衣")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|wardrobe_search/shoes" }?.status,
+                       "最近一次检索找到 1 件候选单品，参考类别、合身状态")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|weather_read" }?.status, "已取得目标日期的天气预报")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|candidate_rejected" }?.status, "天气条件需要增加外套")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|candidate_validated" }?.status,
+                       "4 件单品，当前可穿、搭配完整、天气条件")
+        XCTAssertFalse(details.rows.contains { $0.id == "fact|reply_checked" })
+        XCTAssertFalse(details.rows.map(\.status).joined().contains("secret"))
+    }
+
+    func testExecutionDetailsUseCommittedComparisonOrientationInsteadOfTentativePair() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"completed","activities":{
+          "ask/activity/candidate_comparison":{"activityType":"aidrobe.ask_evidence","content":{"stage":"candidate_comparison","changes":[{"slot":"top","first_color":"red","second_color":"white","first_fit":"slim","second_fit":"regular"}],"dimensions":[{"axis":"color_rule","direction":"second"}]}},
+          "ask/activity/selected_comparison":{"activityType":"aidrobe.ask_evidence","content":{"stage":"selected_comparison","changes":[{"slot":"top","first_color":"white","second_color":"red","first_fit":"regular","second_fit":"slim"}],"dimensions":[{"axis":"color_rule","direction":"first"},{"axis":"formality","direction":"second"},{"axis":"fit_confirmation","direction":"equal"}]}}
+        },"subagents":{"decision":{"type":"SUBAGENT_FINISHED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        let comparison = try XCTUnwrap(details.comparison)
+        XCTAssertTrue(comparison.isCommitted)
+        XCTAssertEqual(details.summary, "已选方案与备选取舍")
+        XCTAssertEqual(comparison.firstLabel, "已选方案")
+        XCTAssertEqual(comparison.secondLabel, "备选方案")
+        XCTAssertEqual(comparison.changes.first?.first, "白色 · 常规")
+        XCTAssertEqual(comparison.changes.first?.second, "红色 · 修身")
+        XCTAssertEqual(comparison.dimensions.first?.detail, "已选方案更符合基础配色规则")
+        XCTAssertEqual(comparison.dimensions[1].detail, "备选方案正式程度更高，不等于更适合场合")
+        XCTAssertEqual(comparison.dimensions[2].detail, "两套方案已确认合身的单品比例一致")
+    }
+
+    func testExecutionDetailsKeepTentativeComparisonDistinctAndOmitUnknownClaims() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"failed","activities":{
+          "ask/activity/candidate_comparison":{"activityType":"aidrobe.ask_evidence","content":{"stage":"candidate_comparison","changes":[{"slot":"outerwear","first_color":"unknown","second_color":"absent","first_fit":"unknown","second_fit":"absent"}],"dimensions":[]}},
+          "ask/activity/selected_comparison":{"activityType":"aidrobe.ask_evidence","content":{"stage":"selected_comparison","changes":[{"slot":"top","first_color":"private","second_color":"white","first_fit":"slim","second_fit":"regular"}],"dimensions":[]}}
+        },"subagents":{"decision":{"type":"SUBAGENT_FINISHED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        let comparison = try XCTUnwrap(details.comparison)
+        XCTAssertFalse(comparison.isCommitted)
+        XCTAssertEqual(comparison.firstLabel, "候选 A")
+        XCTAssertEqual(comparison.secondLabel, "候选 B")
+        XCTAssertEqual(comparison.changes.first?.first, "颜色未记录")
+        XCTAssertEqual(comparison.changes.first?.second, "未选该类单品")
+        XCTAssertTrue(comparison.dimensions.isEmpty)
+    }
+
+    func testExecutionDetailsRejectComparisonWithPrivateOrRepeatedDimensions() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/candidate_comparison":{"activityType":"aidrobe.ask_evidence","content":{"stage":"candidate_comparison","changes":[{"slot":"top","first_color":"white","second_color":"red","first_fit":"regular","second_fit":"slim"}],"dimensions":[{"axis":"color_rule","direction":"first"},{"axis":"color_rule","direction":"second"}]}},
+          "other/activity/selected_comparison":{"activityType":"aidrobe.ask_evidence","content":{"stage":"selected_comparison","changes":[{"slot":"top","first_color":"white","second_color":"red","first_fit":"regular","second_fit":"slim"}],"dimensions":[]}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertNil(details.comparison)
+    }
+
+    func testExecutionDetailsRejectMalformedPublicScope() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/design_scope":{"activityType":"aidrobe.ask_plan","content":{"stage":"scope_committed","mode":"local_adjustment","target_slots":["private"],"preserved_slots":[],"locked_slots":[]}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertFalse(details.rows.contains { $0.id == "scope" || $0.id == "targets" })
+    }
+
+    func testExecutionDetailsReceiptUpdatesOriginalAskWithoutNewDisclosure() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{
+          "ask":{"status":"completed","subagents":{"decision":{"type":"SUBAGENT_FINISHED","name":"aidrobe.ask"}},
+            "activities":{"progress":{"activityType":"agent.progress","content":{"stage":"completed"}}},
+            "tools":{"focus":{"toolCallName":"ui.focus_garment_slot","args":"{}","status":"completed","receipt_run_id":"receipt"}}},
+          "receipt":{"status":"completed","activities":{"progress":{"activityType":"agent.progress","content":{"stage":"completed"}}}},
+          "child":{"status":"completed","parentRunId":"ask"}
+        }}
+        """#)
+        let restored = ThreadProjectionState(runtimeProjection: runtime, runEndSeqs: ["ask": 8, "receipt": 12, "child": 9])
+        let details = try XCTUnwrap(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: nil))
+        XCTAssertEqual(details.runID, "ask")
+        XCTAssertEqual(details.rows.map(\.status), ["已结束", "已完成", "已确认"])
+        XCTAssertNil(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: "receipt"))
+        XCTAssertNil(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: "next", awaitingRequestedRun: true))
+        XCTAssertNil(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: nil, awaitingRequestedRun: true))
+    }
+
+    func testExecutionDetailsAbstainWhenRestoredRunOrderingIsAmbiguous() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{
+          "z-older":{"status":"failed","subagents":{"decision":{"type":"SUBAGENT_ERROR","name":"aidrobe.ask","message":"private"}}},
+          "a-newer":{"status":"completed","subagents":{"decision":{"type":"SUBAGENT_FINISHED","name":"aidrobe.ask"}}}
+        }}
+        """#)
+        var restored = ThreadProjectionState(runtimeProjection: runtime)
+        XCTAssertNil(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: nil))
+        restored.runEndSeqs = ["z-older": 1, "a-newer": 3]
+        XCTAssertEqual(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: nil)?.runID, "a-newer")
+        XCTAssertEqual(
+            AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: "z-older")?.rows.map(\.status),
+            ["未完成", "未完成"]
+        )
+        restored.runEndSeqs = ["z-older": 3, "a-newer": 3]
+        XCTAssertNil(AskExecutionDetails(runs: Array(restored.runs.values), requestedRunID: nil))
+    }
+
+    func testExecutionDetailsDoNotShowStaleAskDuringNewUnidentifiedRun() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{
+          "previous":{"status":"completed","subagents":{"decision":{"type":"SUBAGENT_FINISHED","name":"aidrobe.ask"}}},
+          "new":{"status":"running","activities":{},"subagents":{},"tools":{}}
+        }}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime, runEndSeqs: ["previous": 1])
+        XCTAssertNil(AskExecutionDetails(runs: Array(projection.runs.values), requestedRunID: nil))
+        XCTAssertNil(AskExecutionDetails(runs: Array(projection.runs.values), requestedRunID: "new"))
+    }
+
+    func testExecutionDetailsNeverPresentPendingOrUnknownWorkAsSuccessful() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{
+          "ask":{"status":"cancelled","activities":{"progress":{"activityType":"agent.progress","content":{"stage":"private stage"}}},
+            "subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}},
+            "tools":{"focus":{"toolCallName":"ui.focus_garment_slot","args":"{}","status":"pending"},
+                     "skipped":{"toolCallName":"ui.focus_garment_slot","args":"{}","status":"declined"},
+                     "unknown":{"toolCallName":"ui.focus_garment_slot","args":"{}","status":"private"}}}
+        }}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime)
+        let details = try XCTUnwrap(AskExecutionDetails(runs: Array(projection.runs.values), requestedRunID: nil))
+        XCTAssertEqual(details.rows.map(\.status), ["已停止", "未确认完成", "未确认完成", "已跳过"])
+        XCTAssertFalse(details.rows.contains { $0.id == "stage" })
+    }
+
+    func testExecutionDetailsFollowExplicitResumeAndNeverKeepResolvedConfirmation() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{
+          "ask":{"status":"interrupted","subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}},
+            "interrupts":{"confirm":{"status":"resolved","resume_run_id":"resume"}}},
+          "resume":{"status":"running","activities":{"progress":{"activityType":"agent.progress","content":{"stage":"preparing"}}},
+            "subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}
+        }}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime, runEndSeqs: ["ask": 3])
+        let runs = Array(projection.runs.values)
+        XCTAssertEqual(AskExecutionDetails(runs: runs, requestedRunID: "ask")?.runID, "resume")
+        XCTAssertEqual(AskExecutionDetails(runs: runs, requestedRunID: nil)?.runID, "resume")
+        XCTAssertNil(AskExecutionDetails(runs: runs.filter { $0.runId != "resume" }, requestedRunID: "ask"))
+        XCTAssertNil(AskExecutionDetails(runs: runs.filter { $0.runId != "resume" }, requestedRunID: nil))
+        let pending = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"interrupted","subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}},
+          "interrupts":{"confirm":{"status":"pending"}}}}}
+        """#)
+        let pendingRuns = Array(ThreadProjectionState(runtimeProjection: pending).runs.values)
+        XCTAssertEqual(AskExecutionDetails(runs: pendingRuns, requestedRunID: "ask")?.rows.first?.status, "等待确认")
+    }
+
     @MainActor
     func testAssistantAcknowledgementVariantsAreMetadataNotRealNarrative() {
         for text in [
@@ -2083,6 +2340,79 @@ final class DurableAskIntegrationTests: XCTestCase {
 
         await controller2.detach()
         await stream2.finish()
+    }
+
+    @MainActor
+    func testFreshDeviceRecoversExactServerBoundHistoryWithoutCreatingRun() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(
+            path: "ask-history-server-binding-\(UUID().uuidString)", directoryHint: .isDirectory
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let baseURL = URL(string: "http://127.0.0.1:18081")!
+        let threadID = "server-history-thread"
+        let generation = "898649d7-0781-423b-a56d-e6bab47864ad"
+        let conversationID = "46e422aa-4251-4f01-a551-dd292917ddde"
+        let answerID = "45e422aa-4251-4f01-a551-dd292917ddde"
+        let runID = "confirmed-answer-run"
+        let http = AppDurableHTTPStub { req in
+            let payload: String
+            switch (req.httpMethod, req.url?.path) {
+            case ("GET", "/platform/v1/products/aidrobe/capabilities"):
+                payload = """
+                {"product_code":"aidrobe","protocol_version":"1.0","delivery_profile":"durable/1",
+                 "schema_digest":"\(DurableProtocol.pinnedSchemaDigest)","bindings":["text/event-stream"],
+                 "capabilities":["aidrobe.ask","aidrobe.ask_history_binding/1"]}
+                """
+            case ("GET", "/platform/v1/aidrobe/conversations/\(conversationID)/binding"):
+                payload = """
+                {"thread_id":"\(threadID)","thread_generation":"\(generation)","run_id":"\(runID)","answer_id":"\(answerID)"}
+                """
+            case ("GET", "/platform/v1/tools"):
+                payload = #"{"tools":[]}"#
+            default:
+                return (404, [:], Data())
+            }
+            return (200, ["Content-Type": "application/json"], Data(payload.utf8))
+        }
+        let api = APIClient(
+            environment: AppEnvironment(stage: .development, apiBaseURL: baseURL, devUserID: "dev"),
+            tokens: TokenStore(store: InMemorySecureStore()), transport: http
+        )
+        let stream = AppDurableStreamStub(generation: generation)
+        let controller = DurableAskController(
+            api: api, wardrobe: WardrobeStore(api: api), accountID: "dev",
+            streamingTransport: stream, storage: DurableThreadFileStore(directory: directory),
+            configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1)
+        )
+        await controller.probeCapabilities()
+        await controller.attachConversation(id: conversationID)
+        try await waitForAsync { await stream.connectionCount == 1 }
+        XCTAssertEqual(controller.activeThreadID, threadID)
+        XCTAssertEqual(controller.activeConversationID, conversationID)
+        await stream.push(seq: 1, threadId: threadID, runId: runID,
+            eventJSON: #"{"type":"RUN_STARTED","threadId":"\#(threadID)","runId":"\#(runID)","protocolVersion":"1.0"}"#)
+        await stream.push(seq: 2, threadId: threadID, runId: runID,
+            eventJSON: #"{"type":"SUBAGENT_STARTED","subagentRunId":"decision","name":"aidrobe.ask"}"#)
+        await stream.push(seq: 3, threadId: threadID, runId: runID,
+            eventJSON: """
+            {"type":"STATE_SNAPSHOT","snapshot":{"aidrobe":{"answer_id":"\(answerID)","item_ids":[]},"com.example.durable":{"projection_version":1,"domain_commit":{"id":"commit","status":"confirmed","domain_revisions":[{"aggregate_type":"ask_conversation","aggregate_id":"\(conversationID)","revision":0}]}}}}
+            """)
+        await stream.push(seq: 4, threadId: threadID, runId: runID,
+            eventJSON: #"{"type":"SUBAGENT_FINISHED","subagentRunId":"decision"}"#)
+        await stream.push(seq: 5, threadId: threadID, runId: runID,
+            eventJSON: #"{"type":"RUN_FINISHED","threadId":"\#(threadID)","runId":"\#(runID)","outcome":{"type":"success"}}"#)
+        try await waitFor { controller.historyProcessRunID == runID }
+        XCTAssertEqual(controller.historyProcessRunID, runID)
+        let requests = await http.requests
+        XCTAssertTrue(requests.allSatisfy { $0.httpMethod != "POST" })
+        XCTAssertFalse(requests.contains { $0.url?.path.contains("/threads/\(conversationID)") == true })
+        // A newer active run cannot inherit the history panel's explicit Run ID.
+        await stream.push(seq: 6, threadId: threadID, runId: "new-run",
+            eventJSON: #"{"type":"RUN_STARTED","threadId":"\#(threadID)","runId":"new-run","protocolVersion":"1.0"}"#)
+        try await waitFor { controller.snapshot?.appliedSeq == 6 }
+        XCTAssertNil(controller.historyProcessRunID)
+        await controller.detach()
+        await stream.finish()
     }
 
     @MainActor

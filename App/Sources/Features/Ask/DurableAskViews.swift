@@ -70,6 +70,45 @@ struct DurableConnectionBanner: View {
     }
 }
 
+// MARK: - Public progress semantics
+
+/// Stage keys are a finite workflow vocabulary, not timestamps. The server
+/// records one identity per visited phase; snapshots may sort dictionary keys.
+enum AskPublicProgress {
+    static let orderedKeys = [
+        "preparing", "consulting_wardrobe", "quality_check",
+        "generating_narrative", "awaiting_revision"
+    ]
+
+    static func title(_ stage: String) -> String? {
+        switch stage {
+        case "preparing": "准备本次请求"
+        case "consulting_wardrobe": "查看衣橱"
+        case "quality_check": "检查效果"
+        case "generating_narrative", "narrating": "整理建议"
+        case "awaiting_revision": "核对搭配版本"
+        default: nil
+        }
+    }
+
+    static func recordedStages(_ run: ProjectedRun) -> [String] {
+        let canonical = Set(run.activities.compactMap { activity -> String? in
+            guard activity.activityType == "agent.progress", let stage = activity.stage,
+                  activity.messageId == "\(run.runId)/activity/\(stage)" else { return nil }
+            return stage == "narrating" ? "generating_narrative" : stage
+        })
+        return orderedKeys.filter { canonical.contains($0) }
+    }
+
+    static func currentStage(_ run: ProjectedRun?) -> String? {
+        guard let run else { return nil }
+        if let latest = recordedStages(run).last { return latest }
+        let legacy = run.activities.filter { $0.activityType == "agent.progress" }
+        guard legacy.count == 1, let stage = legacy[0].stage, title(stage) != nil else { return nil }
+        return stage
+    }
+}
+
 // MARK: - Assistant feedback
 
 /// A presentation-only projection of the authoritative Run state. Successful
@@ -136,7 +175,7 @@ struct AskAssistantFeedback: Equatable {
             if working.map({ interruptedRunIDs.contains($0.runId) }) == true {
                 title = "正在恢复这次回答…"
             } else {
-                title = Self.workingCopy(working?.activities.last?.stage)
+                title = Self.workingCopy(AskPublicProgress.currentStage(working))
             }
         } else if latest?.status == "failed",
                   requested != nil || currentCommit != .confirmed || latest?.endSeqId != nil {
@@ -209,6 +248,556 @@ struct AskAssistantFeedbackRow: View {
             }
             .accessibilityIdentifier(feedback.commitStatus.map { "ask.durable.domainCommit.\($0.rawValue)" }
                                      ?? "ask.assistant.status")
+        }
+    }
+}
+
+// MARK: - Public execution details
+
+/// A paired comparison is not a reconstructed model rationale. The committed
+/// event identifies the actual selected outfit; otherwise both are candidates.
+struct AskCandidateComparison: Equatable {
+    struct Change: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let first: String
+        let second: String
+    }
+
+    struct Dimension: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let detail: String
+    }
+
+    let isCommitted: Bool
+    let changes: [Change]
+    let dimensions: [Dimension]
+
+    var firstLabel: String { isCommitted ? "已选方案" : "候选 A" }
+    var secondLabel: String { isCommitted ? "备选方案" : "候选 B" }
+    var summary: String { isCommitted ? "已选方案与备选取舍" : "已比较候选方案" }
+
+    static func recorded(in run: ProjectedRun) -> Self? {
+        for stage in ["selected_comparison", "candidate_comparison"] {
+            let matching = run.activities.filter {
+                $0.activityType == "aidrobe.ask_evidence"
+                    && $0.messageId == "\(run.runId)/activity/\(stage)"
+            }
+            if matching.count == 1, let content = matching.first?.content,
+               let comparison = Self(stage: stage, content: content) {
+                return comparison
+            }
+        }
+        return nil
+    }
+
+    private init?(stage: String, content: JSONValue) {
+        guard let object = content.objectValue,
+              Set(object.keys) == ["stage", "changes", "dimensions"],
+              content["stage"]?.stringValue == stage,
+              let changes = content["changes"]?.arrayValue, (1...5).contains(changes.count),
+              let dimensions = content["dimensions"]?.arrayValue, dimensions.count <= 6 else { return nil }
+        let committed = stage == "selected_comparison"
+        let slots = ["top": "上衣", "bottom": "下装", "outerwear": "外套", "dress": "连衣裙", "shoes": "鞋子"]
+        let colors = [
+            "black": "黑色", "white": "白色", "gray": "灰色", "grey": "灰色", "navy": "藏蓝色",
+            "beige": "米色", "red": "红色", "green": "绿色", "orange": "橙色", "purple": "紫色",
+            "yellow": "黄色", "blue": "蓝色", "brown": "棕色", "pink": "粉色", "khaki": "卡其色",
+            "olive": "橄榄绿", "cream": "奶油色", "burgundy": "酒红色", "silver": "银色", "gold": "金色",
+            "unknown": "颜色未记录", "absent": "未选该类单品"
+        ]
+        let fits = [
+            "regular": "常规", "fitted": "合体", "relaxed": "宽松", "oversized": "廓形",
+            "cropped": "短款", "longline": "长款", "wide_leg": "阔腿", "straight": "直筒",
+            "slim": "修身", "unknown": "版型未记录", "absent": "未选该类单品"
+        ]
+        func piece(_ color: String, _ fit: String) -> String? {
+            guard let colorText = colors[color], let fitText = fits[fit],
+                  (color == "absent") == (fit == "absent") else { return nil }
+            if color == "absent" { return colorText }
+            return fit == "unknown" ? colorText : colorText + " · " + fitText
+        }
+        var parsedChanges: [Change] = []
+        var seenSlots = Set<String>()
+        for change in changes {
+            guard let data = change.objectValue,
+                  Set(data.keys) == ["slot", "first_color", "second_color", "first_fit", "second_fit"],
+                  let slot = change["slot"]?.stringValue, let title = slots[slot],
+                  seenSlots.insert(slot).inserted,
+                  let leftColor = change["first_color"]?.stringValue,
+                  let rightColor = change["second_color"]?.stringValue,
+                  let leftFit = change["first_fit"]?.stringValue,
+                  let rightFit = change["second_fit"]?.stringValue,
+                  leftColor != "absent" || rightColor != "absent",
+                  let left = piece(leftColor, leftFit),
+                  let right = piece(rightColor, rightFit) else { return nil }
+            parsedChanges.append(Change(id: slot, title: title, first: left, second: right))
+        }
+
+        // Direction denotes a measured attribute difference, not an overall winner.
+        let descriptions: [String: (String, String, String)] = [
+            "color_rule": ("配色", "更符合基础配色规则", "基础配色规则结果一致"),
+            "target_style": ("目标风格", "更贴近记录中的目标风格标签", "目标风格标签匹配程度一致"),
+            "avoid_preferences": ("避开偏好", "较少触及已记录的避开偏好", "已知避开偏好匹配次数一致"),
+            "preferred_attributes": ("偏好线索", "匹配更多已记录的正向偏好", "正向偏好匹配次数一致"),
+            "fit_confirmation": ("合身反馈", "已确认合身或宽松可接受的单品比例更高", "已确认合身的单品比例一致"),
+            "formality": ("正式程度", "正式程度更高，不等于更适合场合", "记录的平均正式程度一致")
+        ]
+        var parsedDimensions: [Dimension] = []
+        var seenAxes = Set<String>()
+        for dimension in dimensions {
+            guard let data = dimension.objectValue, Set(data.keys) == ["axis", "direction"],
+                  let axis = dimension["axis"]?.stringValue, let description = descriptions[axis],
+                  seenAxes.insert(axis).inserted,
+                  let direction = dimension["direction"]?.stringValue else { return nil }
+            let detail: String
+            switch direction {
+            case "first": detail = (committed ? "已选方案" : "候选 A") + description.1
+            case "second": detail = (committed ? "备选方案" : "候选 B") + description.1
+            case "equal": detail = "两套方案" + description.2
+            default: return nil
+            }
+            parsedDimensions.append(Dimension(id: axis, title: description.0, detail: detail))
+        }
+        self.isCommitted = committed
+        self.changes = parsedChanges
+        self.dimensions = parsedDimensions
+    }
+}
+
+/// Only attributable, recorded workflow phases and a categorical, committed
+/// Designer scope. Old servers may provide one overwritten progress snapshot;
+/// never reconstruct missing phases, raw reasoning, tool args or provider text.
+struct AskExecutionDetails: Equatable {
+    struct Row: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let status: String
+    }
+
+    let runID: String
+    let rows: [Row]
+    let isActive: Bool
+    let initiallyExpanded: Bool
+    let summary: String?
+    let comparison: AskCandidateComparison?
+
+    init?(runs: [ProjectedRun], requestedRunID: String?, awaitingRequestedRun: Bool = false,
+          isLiveSubmission: Bool = false) {
+        let receiptIDs = Set(runs.flatMap { $0.tools.compactMap(\.receiptRunId) })
+        let roots = runs.filter {
+            $0.parentRunId == nil && !receiptIDs.contains($0.runId)
+        }
+
+        // A public aidrobe.ask subagent is evidence of an Ask execution.
+        // An empty root or a receipt's terminal activity is not.
+        let asks = roots.filter { $0.subagents.contains { $0.name == "aidrobe.ask" } }
+        let selected: ProjectedRun
+        if let requestedRunID {
+            guard let requested = asks.first(where: { $0.runId == requestedRunID }) else { return nil }
+            if requested.status == "interrupted", !requested.interrupts.contains(where: \.isPending) {
+                // A confirmed interrupt is no longer waiting for the user.
+                // Follow only an explicitly linked, identifiable Ask resume;
+                // do not infer a relationship from timing or a receipt Run.
+                let resumeIDs = Set(requested.interrupts.compactMap(\.resumeRunId))
+                guard resumeIDs.count == 1, let resumeID = resumeIDs.first,
+                      let resumed = asks.first(where: { $0.runId == resumeID }) else { return nil }
+                selected = resumed
+            } else {
+                selected = requested
+            }
+        } else {
+            guard !awaitingRequestedRun else { return nil }
+            let active = roots.filter { !$0.isTerminal }
+            if !active.isEmpty {
+                // In particular, do not promote an older answer while a
+                // RUN_STARTED for an unidentified new/receipt Run is open.
+                guard active.count == 1, let current = active.first,
+                      asks.contains(where: { $0.runId == current.runId }) else { return nil }
+                selected = current
+            } else if roots.count == 1, let only = asks.first {
+                selected = only
+            } else {
+                // A full server snapshot may omit terminal sequence numbers.
+                // UUID order is not chronology. Abstain if ordering is missing
+                // or ambiguous, including a newer unidentified terminal root.
+                guard roots.allSatisfy({ $0.endSeqId != nil }),
+                      let maximum = roots.compactMap(\.endSeqId).max(),
+                      roots.filter({ $0.endSeqId == maximum }).count == 1,
+                      let latest = asks.first(where: { $0.endSeqId == maximum }) else { return nil }
+                selected = latest
+            }
+        }
+
+        guard selected.status != "interrupted" || selected.interrupts.contains(where: \.isPending) else {
+            return nil
+        }
+
+        var rows: [Row] = []
+        if let status = Self.runStatus(selected.status) {
+            rows.append(Row(id: "run", title: "本次请求", status: status))
+        }
+        let stages = AskPublicProgress.recordedStages(selected)
+        for (index, stage) in stages.enumerated() {
+            guard let title = AskPublicProgress.title(stage) else { continue }
+            let status: String
+            if index < stages.count - 1 {
+                status = "已进行"
+            } else {
+                switch selected.status {
+                case "completed": status = "已结束"
+                case "interrupted": status = "等待确认"
+                case "cancelled": status = "已停止"
+                case "failed": status = "未确认完成"
+                default: status = "进行中"
+                }
+            }
+            rows.append(Row(id: "stage|\(stage)", title: title, status: status))
+        }
+        // Compatibility with an older ledger that replaces one progress row.
+        if stages.isEmpty, !selected.isTerminal,
+           let stage = AskPublicProgress.currentStage(selected),
+           let title = AskPublicProgress.title(stage) {
+            rows.append(Row(id: "stage", title: "当前阶段", status: title))
+        }
+        let scope = Self.publicScope(selected)
+        let facts = Self.publicEvidence(selected)
+        rows.append(contentsOf: facts.filter { $0.id == "fact|context_prepared" })
+        rows.append(contentsOf: scope)
+        rows.append(contentsOf: facts.filter { $0.id != "fact|context_prepared" })
+        let decisions = selected.subagents.filter { $0.name == "aidrobe.ask" }
+        if decisions.count == 1, let status = Self.decisionStatus(decisions[0].status, runStatus: selected.status) {
+            rows.append(Row(id: "decision", title: "搭配建议", status: status))
+        }
+        for tool in selected.tools where tool.toolCallName == "ui.focus_garment_slot" {
+            if let status = Self.focusStatus(tool.status, runStatus: selected.status) {
+                rows.append(Row(id: "focus|\(tool.id)", title: "定位推荐衣物", status: status))
+            }
+        }
+        guard !rows.isEmpty else { return nil }
+        runID = selected.runId
+        self.rows = rows
+        isActive = !selected.isTerminal
+        // Replay can briefly project a running state. Only the current submission
+        // should open automatically; history must respect the user's disclosure choice.
+        initiallyExpanded = isLiveSubmission && !selected.isTerminal
+        comparison = AskCandidateComparison.recorded(in: selected)
+        summary = comparison?.summary ?? scope.first?.status ?? facts.last?.title
+            ?? AskPublicProgress.currentStage(selected).flatMap(AskPublicProgress.title)
+    }
+
+    private static func publicScope(_ run: ProjectedRun) -> [Row] {
+        let committed = run.activities.filter {
+            $0.activityType == "aidrobe.ask_plan" && $0.messageId == "\(run.runId)/activity/design_scope"
+        }
+        let planned = run.activities.filter {
+            $0.activityType == "aidrobe.ask_plan" && $0.messageId == "\(run.runId)/activity/design_scope_planned"
+        }
+        let isCommitted = !committed.isEmpty
+        let matching = isCommitted ? committed : planned
+        guard matching.count == 1, let content = matching.first?.content,
+              content["stage"]?.stringValue == (isCommitted ? "scope_committed" : "scope_planned"),
+              let mode = content["mode"]?.stringValue else { return [] }
+        let modeTitle: String
+        switch mode {
+        case "local_adjustment": modeTitle = "局部调整"
+        case "additive_refinement": modeTitle = "补充搭配"
+        case "full_redesign": modeTitle = "整套重新搭配"
+        default: return []
+        }
+        let titles = ["top": "上衣", "bottom": "下装", "outerwear": "外套", "dress": "连衣裙", "shoes": "鞋子"]
+        func slots(_ key: String) -> [String]? {
+            guard let values = content[key]?.arrayValue, values.count <= titles.count else { return nil }
+            let keys = values.compactMap(\.stringValue)
+            guard keys.count == values.count, Set(keys).count == keys.count,
+                  keys.allSatisfy({ titles[$0] != nil }) else { return nil }
+            return keys.compactMap { titles[$0] }
+        }
+        guard let targets = slots("target_slots"), let preserved = slots("preserved_slots"),
+              let locked = slots("locked_slots") else { return [] }
+        var rows = [Row(id: "scope", title: isCommitted ? "搭配思路" : "搭配计划", status: modeTitle)]
+        if !targets.isEmpty {
+            rows.append(Row(id: "targets", title: "可调整范围", status: targets.joined(separator: "、")))
+        }
+        if !preserved.isEmpty {
+            rows.append(Row(
+                id: "preserved", title: isCommitted ? "保留原有单品" : "计划保留单品",
+                status: preserved.joined(separator: "、")
+            ))
+        }
+        if !locked.isEmpty {
+            rows.append(Row(id: "locked", title: "锁定单品", status: locked.joined(separator: "、")))
+        }
+        return rows
+    }
+
+    /// Snapshot dictionaries have no chronology. Show a semantic collection
+    /// of the latest recorded fact of each kind, never a made-up thought log.
+    private static func publicEvidence(_ run: ProjectedRun) -> [Row] {
+        let filters = [
+            "category": "类别", "color": "颜色", "season": "季节", "formality": "正式程度",
+            "fit": "合身状态", "name": "单品名称", "style": "风格", "preference": "已有偏好"
+        ]
+        let checks = [
+            "wearable": "当前可穿", "completeness": "搭配完整", "season": "季节合适",
+            "scope": "符合调整要求", "occasion": "场合合适", "weather": "天气条件"
+        ]
+        let reasons = [
+            "scope": "不符合本次调整要求", "unavailable_item": "有单品当前不可穿",
+            "missing_piece": "缺少必要单品", "conflicting_slots": "单品类别冲突",
+            "season": "单品不适合这个季节", "weather": "天气条件需要增加外套",
+            "occasion": "正式程度不符合场合"
+        ]
+        func labels(_ value: JSONValue?, _ vocabulary: [String: String]) -> [String]? {
+            guard let values = value?.arrayValue, values.count <= vocabulary.count else { return nil }
+            let codes = values.compactMap(\.stringValue)
+            guard codes.count == values.count, Set(codes).count == codes.count,
+                  codes.allSatisfy({ vocabulary[$0] != nil }) else { return nil }
+            return codes.compactMap { vocabulary[$0] }
+        }
+        let categories = ["top": "上衣", "bottom": "下装", "outerwear": "外套", "dress": "连衣裙", "shoes": "鞋子"]
+        let categoryOrder = ["top", "bottom", "outerwear", "dress", "shoes"]
+        let stages: [(String, String?)] = [("context_prepared", nil), ("wardrobe_search", nil)]
+            + categoryOrder.map { ("wardrobe_search", Optional($0)) }
+            + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked"].map { ($0, nil) }
+        return stages.compactMap { stage, category in
+            let key = stage + (category.map { "/" + $0 } ?? "")
+            let matching = run.activities.filter {
+                $0.activityType == "aidrobe.ask_evidence" && $0.messageId == "\(run.runId)/activity/\(key)"
+            }
+            guard matching.count == 1, let content = matching.first?.content,
+                  content["stage"]?.stringValue == stage,
+                  content["category"]?.stringValue == category else { return nil }
+            let id = "fact|\(key)"
+            switch stage {
+            case "context_prepared":
+                guard let count = content["count"]?.intValue, (0...80).contains(count),
+                      let preferenceCount = content["preference_count"]?.intValue, (0...16).contains(preferenceCount),
+                      let hasHistory = content["has_history"]?.boolValue else { return nil }
+                var sources = [count == 0 ? "没有可用衣物资料" : "\(count) 件衣物资料"]
+                if preferenceCount > 0 { sources.append("\(preferenceCount) 条偏好线索") }
+                if hasHistory { sources.append("此前对话") }
+                return Row(id: id, title: "理解你的情况", status: "本次上下文：" + sources.joined(separator: "、"))
+            case "wardrobe_search":
+                guard let count = content["count"]?.intValue, (0...20).contains(count),
+                      let criteria = labels(content["filters"], filters) else { return nil }
+                let description = count == 0 ? "最近一次检索没有找到符合条件的单品" : "最近一次检索找到 \(count) 件候选单品"
+                let detail = criteria.isEmpty ? description : description + "，参考" + criteria.joined(separator: "、")
+                return Row(id: id, title: category.flatMap { categories[$0] }.map { "检索" + $0 } ?? "检索衣橱", status: detail)
+            case "weather_read":
+                let detail: String
+                switch content["kind"]?.stringValue {
+                case "current": detail = "已取得实时天气"
+                case "forecast": detail = "已取得目标日期的天气预报"
+                case "unavailable": detail = "暂未取得天气，不将其当作已确认条件"
+                default: return nil
+                }
+                return Row(id: id, title: "了解天气", status: detail)
+            case "candidate_rejected":
+                guard let reason = content["reason"]?.stringValue, let detail = reasons[reason] else { return nil }
+                return Row(id: id, title: "排除一个候选方案", status: detail)
+            case "candidate_validated", "reply_checked":
+                guard let count = content["count"]?.intValue, (1...8).contains(count),
+                      let criteria = labels(content["criteria"], checks),
+                      criteria.contains("当前可穿") else { return nil }
+                return Row(
+                    id: id, title: stage == "reply_checked" ? "回复前复核" : "候选方案通过检查",
+                    status: "\(count) 件单品，" + criteria.joined(separator: "、")
+                )
+            default: return nil
+            }
+        }
+    }
+
+    private static func runStatus(_ status: String) -> String? {
+        switch status {
+        case "running": "处理中"
+        case "completed": "已结束"
+        case "interrupted": "等待确认"
+        case "cancelled": "已停止"
+        case "failed": "未完成"
+        default: nil
+        }
+    }
+
+    private static func decisionStatus(_ status: String, runStatus: String) -> String? {
+        switch status {
+        case "running":
+            runStatus == "running" ? "处理中" : "未确认完成"
+        case "completed": "已完成"
+        case "failed": runStatus == "cancelled" ? "已停止" : "未完成"
+        case "suspended": "已暂停"
+        default: nil
+        }
+    }
+
+    private static func focusStatus(_ status: String, runStatus: String) -> String? {
+        switch status {
+        case "streaming":
+            runStatus == "running" ? "准备中" : "未确认完成"
+        case "pending":
+            (runStatus == "running" || runStatus == "completed") ? "等待设备确认" : "未确认完成"
+        case "completed": "已确认"
+        case "failed": "未完成"
+        case "declined": "已跳过"
+        default: nil
+        }
+    }
+}
+
+private struct AskCandidateComparisonView: View {
+    let comparison: AskCandidateComparison
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.control) {
+            Text("方案取舍")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.label)
+                .accessibilityIdentifier("ask.executionDetails.comparison")
+            Text(comparison.isCommitted ? "最终选择与另一套已核实候选的差别" : "两套已通过检查的候选，尚未确认最终选择")
+                .font(.caption)
+                .foregroundStyle(Color.secondaryLabel)
+            HStack(alignment: .top, spacing: Spacing.control) {
+                Text(comparison.firstLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(comparison.isCommitted ? Color.accent : Color.label)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(comparison.secondLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.secondaryLabel)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ForEach(comparison.changes) { change in
+                VStack(alignment: .leading, spacing: Spacing.tight) {
+                    Text(change.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.secondaryLabel)
+                    HStack(alignment: .top, spacing: Spacing.control) {
+                        Text(change.first)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(change.second)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(Color.label)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(change.title)，\(comparison.firstLabel)：\(change.first)，\(comparison.secondLabel)：\(change.second)")
+                .accessibilityIdentifier("ask.executionDetails.comparison.change." + change.id)
+            }
+            Divider().overlay(Color.separator)
+            if comparison.dimensions.isEmpty {
+                Text("现有属性不足以判断哪套更合适。")
+                    .font(.footnote)
+                    .foregroundStyle(Color.secondaryLabel)
+            } else {
+                ForEach(comparison.dimensions) { dimension in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(dimension.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.secondaryLabel)
+                        Text(dimension.detail)
+                            .font(.footnote)
+                            .foregroundStyle(Color.label)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("ask.executionDetails.comparison.axis." + dimension.id)
+                }
+            }
+            Text("基于衣橱中可核实的属性，不代表整体审美评分，也不推断身材比例。")
+                .font(.caption)
+                .foregroundStyle(Color.tertiaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Spacing.control)
+        .background(Color.secondaryLabel.opacity(0.05), in: RoundedRectangle(cornerRadius: Radius.tile))
+    }
+}
+
+struct AskExecutionDetailsView: View {
+    let details: AskExecutionDetails
+    @State private var expanded: Bool
+
+    init(details: AskExecutionDetails) {
+        self.details = details
+        _expanded = State(initialValue: details.initiallyExpanded)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.tight) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: Spacing.control) {
+                    VStack(alignment: .leading, spacing: Spacing.tight) {
+                        Text("思考与搭配过程")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Color.label)
+                        if !expanded, let summary = details.summary {
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(Color.secondaryLabel)
+                        }
+                    }
+                    Spacer(minLength: Spacing.tight)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.secondaryLabel)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("思考与搭配过程")
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            .accessibilityIdentifier("ask.executionDetails")
+
+            if expanded {
+                VStack(alignment: .leading, spacing: Spacing.tight) {
+                    if let comparison = details.comparison {
+                        AskCandidateComparisonView(comparison: comparison)
+                    }
+                    ForEach(details.rows) { row in
+                        if row.id.hasPrefix("fact|") {
+                            VStack(alignment: .leading, spacing: Spacing.tight) {
+                                Text(row.title)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(Color.label)
+                                Text(row.status)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color.secondaryLabel)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, Spacing.tight)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("ask.executionDetails.row." + row.id)
+                        } else {
+                            HStack(alignment: .firstTextBaseline, spacing: Spacing.control) {
+                                Text(row.title)
+                                    .foregroundStyle(Color.secondaryLabel)
+                                Spacer(minLength: Spacing.tight)
+                                Text(row.status)
+                                    .foregroundStyle(Color.label)
+                                    .multilineTextAlignment(.trailing)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .font(.footnote)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("ask.executionDetails.row." + row.id)
+                        }
+                    }
+                    Text("展示实际记录的搭配计划、检索、比较与检查依据。")
+                        .font(.caption)
+                        .foregroundStyle(Color.tertiaryLabel)
+                        .accessibilityIdentifier("ask.executionDetails.content")
+                }
+                .padding(.top, Spacing.tight)
+            }
         }
     }
 }

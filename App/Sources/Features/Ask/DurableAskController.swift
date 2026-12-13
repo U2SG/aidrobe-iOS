@@ -84,6 +84,18 @@ final class DurableAskController {
     private(set) var isInvalidated = false
     private(set) var activeThreadID: String?
     private(set) var activeConversationID: String?
+    private var historyBinding: AskHistoryBinding?
+    private var attachmentToken = UUID()
+    private var conversationLookupToken: UUID?
+
+    /// A server-authorized exact saved answer, not a guess from the order of
+    /// UUIDs in a restored snapshot. A newer run or answer supersedes it.
+    var historyProcessRunID: String? {
+        guard let binding = historyBinding, activeThreadID == binding.threadId,
+              confirmedAnswerID?.lowercased() == binding.answerId.lowercased(),
+              runs.allSatisfy(\.isTerminal) else { return nil }
+        return binding.runId
+    }
     private(set) var resolvedAnswer: ResolvedDurableAnswer?
     private(set) var isResolvingAnswer = false
     private(set) var answerResolutionError: String?
@@ -246,7 +258,8 @@ final class DurableAskController {
     }
 
     var canSubmitQuestion: Bool {
-        guard isActiveAccount, isDurableAskCompatibleForSubmission, !isSending, !isRetryingPending, !suppressesDomainWrites else { return false }
+        guard isActiveAccount, isDurableAskCompatibleForSubmission, conversationLookupToken == nil,
+              !isSending, !isRetryingPending, !suppressesDomainWrites else { return false }
         if snapshot?.isThreadUnavailable == true { return true }
         return !hasUnsettledSubmission && !isResolvingAnswer && snapshot?.hasPendingRunIntent != true
             && activeInterruptedRun == nil && activeRuns.isEmpty
@@ -311,32 +324,44 @@ final class DurableAskController {
         }
     }
 
-    /// Resolves a business `ask_conversation` ID through persisted Durable bindings to its
-    /// actual Durable `thread_id` and resumes that Thread. NEVER uses a business conversation
-    /// UUID as a Durable Thread ID.
+    /// Resolve a business conversation through an owner-scoped server binding
+    /// when supported, otherwise retain the legacy local-only binding path.
+    /// Never use a business UUID as a Durable Thread ID or create a Run here.
     func attachConversation(id conversationID: String) async {
         guard isActiveAccount else { return }
-        let binding = try? await storage.loadConversationBinding(
+        if activeConversationID == conversationID, session != nil, snapshot?.isThreadUnavailable != true {
+            return
+        }
+        let token = UUID()
+        attachmentToken = token
+        conversationLookupToken = token
+        defer {
+            if conversationLookupToken == token { conversationLookupToken = nil }
+        }
+        let local = try? await storage.loadConversationBinding(
             serverURL: serverURL.absoluteString,
             accountId: accountID,
             productCode: DurableProtocol.productCode,
             conversationId: conversationID
         )
-        guard isActiveAccount else { return }
-        guard let binding else {
-            // No Durable Thread bound to this business conversation: stay detached with zero 404 requests.
-            await detach()
+        guard isActiveAccount, attachmentToken == token else { return }
+        var remote: AskHistoryBinding?
+        if capabilities?.supportsAskHistoryBinding == true, UUID(uuidString: conversationID) != nil {
+            remote = try? await client.getAskHistoryBinding(conversationId: conversationID)
+        }
+        guard isActiveAccount, attachmentToken == token else { return }
+        guard let threadID = remote?.threadId ?? local?.threadId else {
+            await detach(preservingAttachment: token)
+            guard isActiveAccount, attachmentToken == token else { return }
             activeConversationID = conversationID
             return
         }
+        if activeThreadID != threadID || session == nil || snapshot?.isThreadUnavailable == true {
+            await attachThread(id: threadID, createIfNew: false, preservingAttachment: token)
+        }
+        guard isActiveAccount, attachmentToken == token, activeThreadID == threadID else { return }
         activeConversationID = conversationID
-        if activeThreadID == binding.threadId, session != nil, snapshot?.isThreadUnavailable != true {
-            return
-        }
-        await attachThread(id: binding.threadId, createIfNew: false)
-        if isActiveAccount {
-            activeConversationID = conversationID
-        }
+        historyBinding = remote
     }
 
     /// Recover a first or follow-up Ask even when no conversation ID has been
@@ -417,13 +442,20 @@ final class DurableAskController {
     }
 
     /// Opens an existing Thread (single subscription from persisted applied cursor, D-26).
-    func attachThread(id threadID: String, createIfNew: Bool = false, preservingSubmission: Bool = false) async {
+    func attachThread(
+        id threadID: String, createIfNew: Bool = false, preservingSubmission: Bool = false,
+        preservingAttachment: UUID? = nil
+    ) async {
         guard isActiveAccount else { return }
-        if activeThreadID == threadID, session != nil { return }
+        let token = preservingAttachment ?? UUID()
+        if preservingAttachment != nil, attachmentToken != token { return }
+        attachmentToken = token
+        if preservingAttachment == nil { conversationLookupToken = nil }
+        if activeThreadID == threadID, session != nil, snapshot?.isThreadUnavailable != true { return }
 
         let expectedSubmissionID = preservingSubmission ? submittedTurn?.runID : nil
-        await detach(preservingSubmission: preservingSubmission)
-        guard isActiveAccount,
+        await detach(preservingSubmission: preservingSubmission, preservingAttachment: token)
+        guard isActiveAccount, attachmentToken == token,
               !preservingSubmission || submittedTurn?.runID == expectedSubmissionID else { return }
         activeThreadID = threadID
 
@@ -509,7 +541,12 @@ final class DurableAskController {
         }
     }
 
-    func detach(preservingSubmission: Bool = false) async {
+    func detach(preservingSubmission: Bool = false, preservingAttachment: UUID? = nil) async {
+        let token = preservingAttachment ?? UUID()
+        if preservingAttachment != nil, attachmentToken != token { return }
+        attachmentToken = token
+        if preservingAttachment == nil { conversationLookupToken = nil }
+        historyBinding = nil
         let previousRunID = submittedTurn?.runID
         let pendingWrite = submissionPersistenceTask
         if !preservingSubmission {
@@ -529,6 +566,7 @@ final class DurableAskController {
             session = nil
             await existing.close()
         }
+        guard attachmentToken == token else { return }
         activeThreadID = nil
         activeConversationID = nil
         snapshot = nil
@@ -541,6 +579,7 @@ final class DurableAskController {
         actionError = nil
         if !preservingSubmission {
             _ = try? await pendingWrite?.value
+            guard attachmentToken == token else { return }
             try? await storage.removeActiveAsk(
                 serverURL: serverURL.absoluteString, accountId: accountID, productCode: DurableProtocol.productCode,
                 expectedRunId: previousRunID
@@ -558,6 +597,9 @@ final class DurableAskController {
             return
         }
         isInvalidated = true
+        attachmentToken = UUID()
+        conversationLookupToken = nil
+        historyBinding = nil
         submittedTurn = nil
         runTiming = nil
         timingMessageIDs.removeAll()
@@ -609,6 +651,7 @@ final class DurableAskController {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 2000 else { return false }
 
+        historyBinding = nil
         let runID = UUID().uuidString
         runTiming = AskRunTiming(runID: runID, startedAt: ContinuousClock().now)
         timingMessageIDs.removeAll()

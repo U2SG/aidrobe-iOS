@@ -823,6 +823,74 @@ final class RealDataSimulatorUITests: XCTestCase {
         try shot("09-history-reopened")
     }
 
+    /// Read-only acceptance: reopen a previously completed Ask in the
+    /// disposable Durable stack. No provider request or new Run is submitted.
+    func testExecutionDetailsRestoredDisclosure() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_EXECUTION_DETAILS_UI"] == "1")
+        continueAfterFailure = false
+        let question = try XCTUnwrap(env["AIDROBE_EXECUTION_DETAILS_QUESTION"])
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        XCTAssertEqual(installed["AIDROBE_APP_ENV"] as? String, "development")
+        let expectedBase = env["AIDROBE_EXECUTION_DETAILS_API_URL"] ?? "http://127.0.0.1:18081"
+        XCTAssertTrue(["http://127.0.0.1:18081", "http://127.0.0.1:18084"].contains(expectedBase))
+        XCTAssertEqual(installed["AIDROBE_API_BASE_URL"] as? String, expectedBase)
+        XCTAssertEqual((installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased(),
+                       "d3a7b8c1-4e92-4f6b-8d31-7a2c9e5f1048")
+
+        try launch()
+        tab("问问")
+        let history = app.buttons["ask.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 12))
+        history.tap()
+        XCTAssertTrue(app.navigationBars["之前问过"].waitForExistence(timeout: 10))
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", question)).firstMatch
+        if !row.waitForExistence(timeout: 3) {
+            let search = app.searchFields.firstMatch
+            XCTAssertTrue(search.waitForExistence(timeout: 5))
+            search.tap()
+            search.typeText(question)
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        row.tap()
+        let answer = app.staticTexts.matching(identifier: "ask.answer").firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 20))
+        let details = app.buttons["ask.executionDetails"]
+        XCTAssertTrue(details.waitForExistence(timeout: 20), "A uniquely attributable restored Ask should expose details")
+        show(details)
+        let content = app.descendants(matching: .any)["ask.executionDetails.content"].firstMatch
+        XCTAssertEqual(details.value as? String, "已折叠")
+        XCTAssertFalse(content.exists, "Restored details must be collapsed by default")
+        details.tap()
+        XCTAssertTrue(content.waitForExistence(timeout: 8), "Tapping should reveal the public execution status")
+        XCTAssertEqual(details.value as? String, "已展开")
+        if env["AIDROBE_EXECUTION_DETAILS_EXPECT_EVIDENCE"] == "1" {
+            let fact = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS %@", "理解你的情况")
+            ).firstMatch
+            XCTAssertTrue(fact.waitForExistence(timeout: 8), "Real saved context evidence must be visible")
+        }
+        if env["AIDROBE_EXECUTION_DETAILS_EXPECT_COMPARISON"] == "1" {
+            let comparison = app.staticTexts["ask.executionDetails.comparison"]
+            XCTAssertTrue(comparison.waitForExistence(timeout: 8), "Actual candidate comparison must be visible")
+            XCTAssertTrue(app.staticTexts["已选方案"].waitForExistence(timeout: 20), "A committed comparison must identify the selected candidate")
+            XCTAssertTrue(app.staticTexts["备选方案"].waitForExistence(timeout: 8), "A committed comparison must show the alternative")
+            show(comparison)
+        }
+        try shot("execution-details-expanded")
+        show(details)
+        details.tap()
+        XCTAssertEqual(details.value as? String, "已折叠")
+        XCTAssertFalse(content.exists, "Tapping again should hide the details")
+        XCTAssertTrue(answer.exists, "Expanding details must not remove the canonical answer")
+        try shot("execution-details-collapsed")
+    }
+
     /// Reuses a previously completed real-Qwen multi-garment answer so horizontal
     /// scrolling can be verified without another provider call or Run admission.
     func testJDurableRestoredMultiGarmentConversationCanScrollBothDirections() throws {

@@ -46,6 +46,21 @@ public struct ThreadInfo: Decodable, Sendable, Equatable {
     }
 }
 
+/// Aidrobe product extension, gated independently of the frozen AG-UI profile.
+public struct AskHistoryBinding: Decodable, Sendable, Equatable {
+    public let threadId: String
+    public let threadGeneration: String
+    public let runId: String
+    public let answerId: String
+
+    enum CodingKeys: String, CodingKey {
+        case threadId = "thread_id"
+        case threadGeneration = "thread_generation"
+        case runId = "run_id"
+        case answerId = "answer_id"
+    }
+}
+
 public enum ObserveKind: String, Codable, Sendable, Equatable {
     case `import` = "import"
     case tryon = "tryon"
@@ -398,6 +413,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
         capabilities.contains("aidrobe.canonical_answer_reader/1")
     }
 
+    public var supportsAskHistoryBinding: Bool {
+        capabilities.contains("aidrobe.ask_history_binding/1")
+    }
+
     public var supportsObserveImport: Bool {
         capabilities.contains("observe.import")
     }
@@ -496,6 +515,24 @@ public struct DurableAPIClient: Sendable {
         let encoded = try DurableIdentifier.encodePathSegment(productCode)
         let request = try makeJSONRequest(method: "GET", path: "/platform/v1/products/\(encoded)/capabilities")
         return try await sendJSON(request, expectedStatus: 200)
+    }
+
+    public func getAskHistoryBinding(conversationId: String) async throws -> AskHistoryBinding {
+        guard UUID(uuidString: conversationId) != nil else {
+            throw DurableError.invalidRequest("Expected an Ask conversation UUID")
+        }
+        let encoded = try DurableIdentifier.encodePathSegment(conversationId)
+        let request = try makeJSONRequest(
+            method: "GET", path: "/platform/v1/aidrobe/conversations/\(encoded)/binding",
+            headers: ["Cache-Control": "no-cache"]
+        )
+        let binding: AskHistoryBinding = try await sendJSON(request, expectedStatus: 200)
+        try DurableIdentifier.validate(binding.threadId)
+        try DurableIdentifier.validate(binding.runId)
+        guard UUID(uuidString: binding.threadGeneration) != nil, UUID(uuidString: binding.answerId) != nil else {
+            throw DurableError.protocolViolation("Invalid Ask history binding")
+        }
+        return binding
     }
 
     // 2. GET /platform/v1/tools
