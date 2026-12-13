@@ -659,6 +659,16 @@ final class DurableAskController {
             actionError = "当前服务暂不支持 PDF 文本参考。"
             return false
         }
+        guard !textMaterials.contains(where: { $0.pdfTextSource?.ocrPages.isEmpty == false })
+                || capabilities?.supportsAskPDFOCR == true else {
+            actionError = "当前服务暂不支持扫描 PDF 文字参考。"
+            return false
+        }
+        guard !textMaterials.contains(where: { $0.docxTextSource })
+                || capabilities?.supportsAskDOCXText == true else {
+            actionError = "当前服务暂不支持 Word 正文参考。"
+            return false
+        }
         guard referenceImage == nil || capabilities?.supportsAskImageMaterials == true else {
             actionError = "当前服务暂不支持参考图片分析。"
             return false

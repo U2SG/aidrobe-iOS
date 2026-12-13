@@ -426,6 +426,19 @@ final class DurableAskIntegrationTests: XCTestCase {
                        "已准备 2 份文本素材，含 1 份 PDF 文字层，其中 1 份未覆盖全部页面文字")
     }
 
+    func testWordAndScanEvidenceDisclosesOCRAndCoverage() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/materials_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"materials_prepared","count":3,"image_count":1,"pdf_text_count":1,"pdf_partial_count":1,"pdf_ocr_count":1,"docx_text_count":1}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertEqual(details.rows.first { $0.id == "fact|materials_prepared" }?.status,
+                       "已准备 1 张参考图、2 份文本素材，含 1 份 PDF 文字（1 份含 OCR，识别可能有误），其中 1 份未覆盖全部页面文字，含 1 份 Word 正文")
+    }
+
     func testExecutionDetailsUseRecordedDecisionEvidenceWithoutInventingSuccess() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{

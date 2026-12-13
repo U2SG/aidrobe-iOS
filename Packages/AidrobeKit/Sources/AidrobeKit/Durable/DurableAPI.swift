@@ -50,27 +50,40 @@ public struct ThreadInfo: Decodable, Sendable, Equatable {
 /// assert that the original page images or layout have been analyzed.
 public struct AskPDFTextSource: Sendable, Equatable {
     public static let maxPages = 20
+    public static let maxOCRPages = 4
     public let totalPages: Int
     public let textPages: [Int]
+    public let ocrPages: [Int]
 
-    public init(totalPages: Int, textPages: [Int]) throws {
-        guard (1...Self.maxPages).contains(totalPages), !textPages.isEmpty,
-              textPages.count <= totalPages, textPages == Array(Set(textPages)).sorted(),
-              textPages.allSatisfy({ (1...totalPages).contains($0) }) else {
-            throw DurableError.invalidRequest("Invalid PDF text page coverage")
+    public init(totalPages: Int, textPages: [Int], ocrPages: [Int] = []) throws {
+        guard (1...Self.maxPages).contains(totalPages),
+              !textPages.isEmpty || !ocrPages.isEmpty,
+              textPages.count + ocrPages.count <= totalPages,
+              ocrPages.count <= Self.maxOCRPages,
+              textPages == Array(Set(textPages)).sorted(),
+              ocrPages == Array(Set(ocrPages)).sorted(),
+              Set(textPages).isDisjoint(with: ocrPages),
+              (textPages + ocrPages).allSatisfy({ (1...totalPages).contains($0) }) else {
+            throw DurableError.invalidRequest("Invalid PDF text/OCR page coverage")
         }
         self.totalPages = totalPages
         self.textPages = textPages
+        self.ocrPages = ocrPages
     }
 
-    public var isComplete: Bool { textPages.count == totalPages }
+    public var coveredPageCount: Int { textPages.count + ocrPages.count }
+    public var isComplete: Bool { coveredPageCount == totalPages }
 
     var metadata: JSONValue {
-        .object([
-            "version": .number(1),
+        var value: [String: JSONValue] = [
+            "version": .number(ocrPages.isEmpty ? 1 : 2),
             "total_pages": .number(Double(totalPages)),
             "text_pages": .array(textPages.map { .number(Double($0)) }),
-        ])
+        ]
+        if !ocrPages.isEmpty {
+            value["ocr_pages"] = .array(ocrPages.map { .number(Double($0)) })
+        }
+        return .object(value)
     }
 }
 
@@ -82,10 +95,15 @@ public struct AskTextMaterial: Sendable, Equatable {
     public let bytes: Data
     public let mimeType: String
     public let pdfTextSource: AskPDFTextSource?
+    public let docxTextSource: Bool
 
-    public init(bytes: Data, mimeType: String, pdfTextSource: AskPDFTextSource? = nil) throws {
+    public init(
+        bytes: Data, mimeType: String,
+        pdfTextSource: AskPDFTextSource? = nil, docxTextSource: Bool = false
+    ) throws {
         guard ["text/plain", "text/markdown", "text/csv"].contains(mimeType),
-              pdfTextSource == nil || mimeType == "text/plain",
+              (pdfTextSource == nil && !docxTextSource) || mimeType == "text/plain",
+              pdfTextSource == nil || !docxTextSource,
               bytes.count <= Self.maxBytes, let decoded = String(data: bytes, encoding: .utf8),
               !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               decoded.unicodeScalars.count <= Self.maxCharacters,
@@ -95,6 +113,7 @@ public struct AskTextMaterial: Sendable, Equatable {
         self.bytes = bytes
         self.mimeType = mimeType
         self.pdfTextSource = pdfTextSource
+        self.docxTextSource = docxTextSource
     }
 
     public static func validate(_ materials: [Self]) throws {
@@ -117,6 +136,10 @@ public struct AskTextMaterial: Sendable, Equatable {
         ]
         if let pdfTextSource {
             part["metadata"] = .object(["aidrobe_pdf_text": pdfTextSource.metadata])
+        } else if docxTextSource {
+            part["metadata"] = .object(["aidrobe_docx_text": .object([
+                "version": .number(1), "coverage": .string("main_document_body")
+            ])])
         }
         return .object(part)
     }
@@ -499,6 +522,14 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
 
     public var supportsAskPDFText: Bool {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_pdf_text/1")
+    }
+
+    public var supportsAskPDFOCR: Bool {
+        supportsAskPDFText && capabilities.contains("aidrobe.ask_pdf_ocr/1")
+    }
+
+    public var supportsAskDOCXText: Bool {
+        supportsAskTextMaterials && capabilities.contains("aidrobe.ask_docx_text/1")
     }
 
     public var supportsAskImageMaterials: Bool {

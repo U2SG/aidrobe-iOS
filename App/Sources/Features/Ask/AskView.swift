@@ -880,8 +880,10 @@ struct AskView<Tools: View>: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(document.name).lineLimit(1)
                                     if let source = document.material.pdfTextSource {
-                                        Text("文字层 · \(source.textPages.count)/\(source.totalPages) 页")
+                                        Text("\(source.ocrPages.isEmpty ? "文字层" : "文字 / OCR") · \(source.coveredPageCount)/\(source.totalPages) 页")
                                             .foregroundStyle(Color.secondaryLabel)
+                                    } else if document.material.docxTextSource {
+                                        Text("Word 正文").foregroundStyle(Color.secondaryLabel)
                                     }
                                 }
                                 Button {
@@ -900,7 +902,11 @@ struct AskView<Tools: View>: View {
                 Text("文档仅供本次回答参考，不会自动记为偏好。")
                     .font(.caption).foregroundStyle(Color.secondaryLabel)
                 if documentMaterials.contains(where: { $0.material.pdfTextSource != nil }) {
-                    Text("PDF 仅提取文字层，图片、扫描页和排版未读取。")
+                    Text("PDF 仅参考已提取文字，OCR 可能有误；不包含图片和排版分析。")
+                        .font(.caption).foregroundStyle(Color.secondaryLabel)
+                }
+                if documentMaterials.contains(where: { $0.material.docxTextSource }) {
+                    Text("Word 仅参考正文文字，不包含页眉页脚、图片及批注。")
                         .font(.caption).foregroundStyle(Color.secondaryLabel)
                 }
             }
@@ -1093,6 +1099,8 @@ struct AskView<Tools: View>: View {
     private var allowedDocumentTypes: [UTType] {
         var types: [UTType] = [.plainText, .commaSeparatedText, UTType(filenameExtension: "md") ?? .plainText]
         if durable?.capabilities?.supportsAskPDFText == true { types.append(.pdf) }
+        if durable?.capabilities?.supportsAskDOCXText == true,
+           let word = UTType(filenameExtension: "docx") { types.append(word) }
         return types
     }
 
@@ -1108,6 +1116,8 @@ struct AskView<Tools: View>: View {
         }
         let original = documentMaterials
         let allowPDF = durable?.capabilities?.supportsAskPDFText == true
+        let allowPDFOCR = durable?.capabilities?.supportsAskPDFOCR == true
+        let allowDOCX = durable?.capabilities?.supportsAskDOCXText == true
         materialError = nil
         do {
             let next = try await Task.detached(priority: .userInitiated) {
@@ -1116,7 +1126,9 @@ struct AskView<Tools: View>: View {
                     try Task.checkCancellation()
                     next.append(AskComposerDocument(
                         name: url.lastPathComponent,
-                        material: try AskDocumentReader.read(url, allowPDF: allowPDF)
+                        material: try AskDocumentReader.read(
+                            url, allowPDF: allowPDF, allowPDFOCR: allowPDFOCR, allowDOCX: allowDOCX
+                        )
                     ))
                 }
                 try AskTextMaterial.validate(next.map(\.material))
@@ -1128,12 +1140,16 @@ struct AskView<Tools: View>: View {
         } catch {
             guard documentReadToken == token, app.accountDataGeneration == generation else { return }
             switch error as? AskDocumentReadError {
-            case .noPDFText: materialError = "这个 PDF 没有可读取的文字层，扫描件暂不支持。"
+            case .noPDFText: materialError = "未读取到可用的 PDF 文字，请换一份清晰文档。"
             case .encryptedPDF: materialError = "暂不支持加密 PDF。"
             case .tooManyPages: materialError = "PDF 最多 20 页，请选择需要参考的页面。"
-            case .tooLarge: materialError = "PDF 原件最多 10 MB；文本文件最多 16 KB。"
+            case .tooManyScanPages: materialError = "每份 PDF 最多识别 4 个无文字层的页面，请先拆分。"
+            case .tooLarge: materialError = "PDF 或 DOCX 原件最多 10 MB；文本文件最多 16 KB。"
             case .unreadablePDF: materialError = "无法读取这个 PDF。"
-            case .tooMuchText: materialError = "PDF 文字超出本次参考限制，请选择较少的页面。"
+            case .unreadableDOCX: materialError = "无法读取这个 Word 文档，请确认是未加密的 DOCX。"
+            case .unsafeDOCX: materialError = "Word 文件结构超出安全读取范围，请另存为普通 DOCX。"
+            case .noDOCXText: materialError = "Word 正文中没有可读取文字。"
+            case .tooMuchText: materialError = "文档文字超出本次参考限制，请缩小范围。"
             default: materialError = "请选择可读取的文档；合计 16 KB / 6000 字符，最多 3 份。"
             }
         }

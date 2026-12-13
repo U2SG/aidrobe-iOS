@@ -202,9 +202,10 @@ private func waitUntil(
         ))
         let reference = try AskImageMaterial.prepare(from: referencePhotoFixture())
         let material = try AskTextMaterial(
-            bytes: Data("[PDF page 2]\nDress code: formal.".utf8), mimeType: "text/plain",
-            pdfTextSource: AskPDFTextSource(totalPages: 3, textPages: [2])
+            bytes: Data("[PDF page 2, OCR]\nDress code: formal.".utf8), mimeType: "text/plain",
+            pdfTextSource: AskPDFTextSource(totalPages: 3, textPages: [], ocrPages: [2])
         )
+        let word = try AskTextMaterial(bytes: Data("Indoor dinner".utf8), mimeType: "text/plain", docxTextSource: true)
         let gate = MaterialAdmissionGate()
         let http = MockDurableHTTPTransport { req in
             guard req.url?.path == "/platform/v1/threads/t-material/runs" else {
@@ -227,7 +228,7 @@ private func waitUntil(
                                           configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1))
         do {
             _ = try await session.sendAsk(question: "Use this invitation.", runId: "material-run",
-                                          idempotencyKey: "stable-material", textMaterials: [material],
+                                          idempotencyKey: "stable-material", textMaterials: [material, word],
                                           referenceImage: reference)
             Issue.record("Expected transport timeout")
         } catch DurableError.network {
@@ -237,7 +238,7 @@ private func waitUntil(
         let intent = try #require(saved.pendingRunIntent)
         let content = try #require(intent.requestBody["input"]?["messages"]?.arrayValue?.last?["content"]?.arrayValue)
         #expect(content == [.object(["type": .string("text"), "text": .string("Use this invitation.")]),
-                            material.contentPart, reference.contentPart])
+                            material.contentPart, word.contentPart, reference.contentPart])
         #expect(intent.requestBody["input"]?["messages"]?.arrayValue?.first?["content"] == .string("Old question"))
         #expect(!String(decoding: try intent.requestBody.encodedData(), as: UTF8.self).contains("OLD_PRIVATE_BYTES"))
         #expect(intent.runId == "material-run")

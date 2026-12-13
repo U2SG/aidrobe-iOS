@@ -609,17 +609,25 @@ struct AskExecutionDetails: Equatable {
                 let images = content["image_count"]?.intValue ?? 0
                 guard (0...1).contains(images), images <= count else { return nil }
                 let textCount = count - images
+                let word = content["docx_text_count"]?.intValue ?? 0
+                guard (0...textCount).contains(word),
+                      content["docx_text_count"] == nil || word > 0 else { return nil }
                 var detail = images == 0 ? "已准备 \(count) 份文本素材" :
                     "已准备 \(images) 张参考图、\(textCount) 份文本素材"
                 if content["pdf_text_count"] != nil || content["pdf_partial_count"] != nil {
-                    guard let pdf = content["pdf_text_count"]?.intValue, pdf > 0, pdf <= textCount,
+                    guard let pdf = content["pdf_text_count"]?.intValue, pdf > 0, pdf <= textCount - word,
                           let partial = content["pdf_partial_count"]?.intValue, (0...pdf).contains(partial)
                     else { return nil }
-                    detail += "，含 \(pdf) 份 PDF 文字层"
+                    let ocr = content["pdf_ocr_count"]?.intValue ?? 0
+                    guard (0...pdf).contains(ocr), content["pdf_ocr_count"] == nil || ocr > 0 else { return nil }
+                    detail += ocr > 0 ? "，含 \(pdf) 份 PDF 文字（\(ocr) 份含 OCR，识别可能有误）" :
+                        "，含 \(pdf) 份 PDF 文字层"
                     if partial > 0 { detail += "，其中 \(partial) 份未覆盖全部页面文字" }
-                } else if images == 0 {
-                    detail += "，供本次回答参考"
+                } else {
+                    guard content["pdf_ocr_count"] == nil else { return nil }
+                    if images == 0 && word == 0 { detail += "，供本次回答参考" }
                 }
+                if word > 0 { detail += "，含 \(word) 份 Word 正文" }
                 return Row(id: id, title: "读取参考素材", status: detail)
             case "context_prepared":
                 guard let count = content["count"]?.intValue, (0...80).contains(count),
