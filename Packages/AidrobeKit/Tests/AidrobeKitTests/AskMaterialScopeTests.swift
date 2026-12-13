@@ -1,0 +1,34 @@
+import Foundation
+import Testing
+@testable import AidrobeKit
+
+@Suite struct AskMaterialScopeTests {
+    @Test func materialScopeCommandsUseOnlyExpectedSource() throws {
+        let reuse = try AskMaterialScopeCommand(mode: .reuse, expectedSource: "confirmed-run")
+        #expect(reuse.payload == .object([
+            "version": .number(1), "mode": .string("reuse"), "expected_source": .string("confirmed-run")
+        ]))
+        let clear = try AskMaterialScopeCommand(mode: .clear, expectedSource: "confirmed-run")
+        #expect(clear.payload["mode"] == .string("clear"))
+        #expect(throws: (any Error).self) { try AskMaterialScopeCommand(mode: .reuse, expectedSource: nil) }
+        #expect(throws: (any Error).self) { try AskMaterialScopeCommand(mode: .clear, expectedSource: "") }
+    }
+
+    @Test func validatesBoundedSourceSummaryWithoutRawMaterial() throws {
+        let value = try JSONDecoder().decode(AskMaterialScopeSummary.self, from: Data("""
+        {"source_run_id":"source","available":true,"count":3,"image_count":1,"pdf_text_count":1,
+         "pdf_partial_count":1,"pdf_ocr_count":1,"docx_text_count":1}
+        """.utf8))
+        try value.validate()
+        #expect(value.sourceRunID == "source" && value.available)
+        for json in [
+            #"{"source_run_id":null,"available":true,"count":1}"#,
+            #"{"source_run_id":"old","available":false,"count":2}"#,
+            #"{"source_run_id":"old","available":true,"count":4}"#,
+            #"{"source_run_id":"old","available":true,"count":1,"pdf_text_count":1,"image_count":1}"#
+        ] {
+            let bad = try JSONDecoder().decode(AskMaterialScopeSummary.self, from: Data(json.utf8))
+            #expect(throws: (any Error).self) { try bad.validate() }
+        }
+    }
+}

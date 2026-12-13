@@ -14,3 +14,5 @@ Backend: `feat/ask-thinking-process` / `.claude/worktrees/ask-thinking-process`�
 PDF 文字层：由系统 PDFKit 在设备上提取，最多 10 MiB / 20 页，文字仍受现有材料合计上限约束；原件不上传、图片/扫描页与布局不被理解。页面覆盖元数据随原始 Run 幂等恢复，能力由服务端 aidrobe.ask_pdf_text/1 控制。文件读取在后台执行，账号/会话切换后丢弃晚到结果。\n\n图片参考：仅普通 Ask 当前轮 1 张图，最多 96 KiB/1024 px，设备本机转换并去元数据，与文档共用最多 3 份材料。服务端 capability aidrobe.ask_image_materials/1 开启后，参考素材菜单提供参考图片/文档，衣橱导入仍为独立操作。显示视觉模型观察到的服饰类别/配色/风格而非推理链，提交前校验现有 256 KiB 请求上限，重试保留原请求且后续不重传历史附件。暂不支持扫描/OCR、已有 Designer 草稿和多图比较。\n
 
 扫描 PDF / Word：PDFKit 无文字层页由本机 Vision OCR（最多 4 个无文字层页，1800 px，保留 OCR 页与原生文字页的独立覆盖记录）。DOCX 通过固定 ZIPFoundation 0.9.21 内存读取受限正文 XML，不解压到磁盘、不读取宏或外部关系；不包含页眉页脚、批注、图像和排版。两类原件 <=10 MiB，继续共享 3 份/16 KiB/6000 字符文本限制，随原 Run 恢复；界面明确显示 OCR 不确定性和正文范围。新增 capabilities 与后端同步，原生包 159/159、App 42/42 本机通过。
+
+当前对话素材保留：服务端 aidrobe.ask_material_scope/1 能力开启后可明确选择继续参考或替换现有来源，原生客户端读取权威 Thread 来源摘要；后续发送复用精确 source Run ID，不重传旧材料，移除在下一轮业务提交成功后生效（不等同历史物理删除）。源状态不明、跨会话或失效时不静默降级。已有 Designer 草稿继续走当前工具链，初次 setup 不接触素材正文。原生 Swift 包 161/161、App 43/43 已通过，远端 CI 与真实连续引用待核验。

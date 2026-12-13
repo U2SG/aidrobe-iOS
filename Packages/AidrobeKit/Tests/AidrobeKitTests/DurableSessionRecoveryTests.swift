@@ -229,7 +229,8 @@ private func waitUntil(
         do {
             _ = try await session.sendAsk(question: "Use this invitation.", runId: "material-run",
                                           idempotencyKey: "stable-material", textMaterials: [material, word],
-                                          referenceImage: reference)
+                                          referenceImage: reference,
+                                          materialScope: AskMaterialScopeCommand(mode: .retain, expectedSource: nil))
             Issue.record("Expected transport timeout")
         } catch DurableError.network {
             // The exact body is saved before admission, including document bytes.
@@ -241,6 +242,9 @@ private func waitUntil(
                             material.contentPart, word.contentPart, reference.contentPart])
         #expect(intent.requestBody["input"]?["messages"]?.arrayValue?.first?["content"] == .string("Old question"))
         #expect(!String(decoding: try intent.requestBody.encodedData(), as: UTF8.self).contains("OLD_PRIVATE_BYTES"))
+        #expect(intent.requestBody["input"]?["forwardedProps"]?["aidrobe_material_scope"] == .object([
+            "version": .number(1), "mode": .string("retain"), "expected_source": .null
+        ]))
         #expect(intent.runId == "material-run")
         #expect(intent.idempotencyKey == "stable-material")
         await session.close()

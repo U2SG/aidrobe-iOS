@@ -405,7 +405,8 @@ public actor DurableThreadSession {
         extraTrailingMessages: [JSONValue] = [],
         initialConversationPrecondition: DomainPrecondition? = nil,
         textMaterials: [AskTextMaterial] = [],
-        referenceImage: AskImageMaterial? = nil
+        referenceImage: AskImageMaterial? = nil,
+        materialScope: AskMaterialScopeCommand? = nil
     ) async throws -> AcceptedRunResponse {
         try requireNotInvalidated()
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,6 +432,11 @@ public actor DurableThreadSession {
         }
         messages.append(contentsOf: extraTrailingMessages)
         let materialParts = textMaterials.map(\.contentPart) + (referenceImage.map { [$0.contentPart] } ?? [])
+        if let materialScope {
+            guard (materialScope.mode == .retain) == !materialParts.isEmpty else {
+                throw DurableError.invalidRequest("Retain requires new materials; reuse and clear require none")
+            }
+        }
         let content: JSONValue = materialParts.isEmpty ? .string(trimmed) : .array(
             [.object(["type": .string("text"), "text": .string(trimmed)])] + materialParts
         )
@@ -448,6 +454,9 @@ public actor DurableThreadSession {
         ]
         if !enabledFrontendTools.isEmpty {
             inputObj["tools"] = .array(enabledFrontendTools.map { $0.toAGUIToolDeclaration() })
+        }
+        if let materialScope {
+            inputObj["forwardedProps"] = .object(["aidrobe_material_scope": materialScope.payload])
         }
 
         var ifMatchHeader: String?

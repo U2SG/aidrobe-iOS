@@ -42,6 +42,8 @@ struct AskView<Tools: View>: View {
     @State private var documentPickerGeneration: UUID?
     @State private var documentReadToken: UUID?
     @State private var materialError: String?
+    @State private var retainReferenceMaterials = false
+    @State private var removeMaterialSource: String?
     @FocusState private var isTyping: Bool
     private let tools: Tools
 
@@ -208,6 +210,12 @@ struct AskView<Tools: View>: View {
                       !(durable.hasUnsettledSubmission && durable.activeThreadID == nil) else { return }
                 Task { await durable.attachConversation(id: newID) }
             }
+            .onChange(of: referenceMaterialCount) { _, count in
+                if count == 0 { retainReferenceMaterials = false }
+            }
+            .onChange(of: durable?.materialScope?.sourceRunID) { _, source in
+                if removeMaterialSource != source { removeMaterialSource = nil }
+            }
             .onChange(of: durable?.activeInterruptedRun?.runId) { _, runID in
                 if runID != dismissedInterruptRunID {
                     dismissedInterruptRunID = nil
@@ -228,6 +236,8 @@ struct AskView<Tools: View>: View {
         draft = ""
         attachments = []
         documentMaterials = []
+        retainReferenceMaterials = false
+        removeMaterialSource = nil
         referenceImage = nil
         referencePickerItem = nil
         referencePickerGeneration = nil
@@ -708,6 +718,8 @@ struct AskView<Tools: View>: View {
         draft = ""
         attachments = []
         documentMaterials = []
+        retainReferenceMaterials = false
+        removeMaterialSource = nil
         referenceImage = nil
         referencePickerItem = nil
         referencePickerGeneration = nil
@@ -853,6 +865,10 @@ struct AskView<Tools: View>: View {
                     .foregroundStyle(Color.secondaryLabel)
             }
             if !attachments.isEmpty { attachmentStrip }
+            if let durable, durable.capabilities?.supportsAskMaterialScope == true,
+               model.baseOutfit == nil, !model.usesInspiration, attachments.isEmpty {
+                retainedReferenceControls(durable)
+            }
             if let referenceImage {
                 HStack(spacing: Spacing.tight) {
                     if let preview = UIImage(data: referenceImage.material.jpeg) {
@@ -899,7 +915,8 @@ struct AskView<Tools: View>: View {
                     }
                 }
                 .scrollIndicators(.hidden)
-                Text("文档仅供本次回答参考，不会自动记为偏好。")
+                Text(retainReferenceMaterials ? "文档将保留在本对话，不会自动记为偏好。" :
+                     "文档仅供本次回答参考，不会自动记为偏好。")
                     .font(.caption).foregroundStyle(Color.secondaryLabel)
                 if documentMaterials.contains(where: { $0.material.pdfTextSource != nil }) {
                     Text("PDF 仅参考已提取文字，OCR 可能有误；不包含图片和排版分析。")
@@ -938,7 +955,8 @@ struct AskView<Tools: View>: View {
                     .accessibilityLabel("从照片添加衣物")
                     .accessibilityIdentifier("ask.attachPhotos")
                     if durable?.capabilities?.supportsAskTextMaterials == true,
-                       model.baseOutfit == nil, !model.usesInspiration, model.designBrief == nil {
+                       model.baseOutfit == nil, !model.usesInspiration,
+                       model.designBrief == nil || durable?.capabilities?.supportsAskMaterialScope == true {
                         if durable?.capabilities?.supportsAskImageMaterials == true {
                             Menu {
                                 Button {
@@ -1067,6 +1085,87 @@ struct AskView<Tools: View>: View {
         }
     }
 
+    @ViewBuilder
+    private func retainedReferenceControls(_ controller: DurableAskController) -> some View {
+        if controller.isLoadingMaterialScope {
+            HStack(spacing: Spacing.tight) {
+                ProgressView().controlSize(.small)
+                Text("正在核对本对话参考资料…").font(.caption)
+            }
+            .foregroundStyle(Color.secondaryLabel)
+        } else if let error = controller.materialScopeError {
+            HStack {
+                Text(error).font(.caption).foregroundStyle(Color.secondaryLabel)
+                Spacer(minLength: 0)
+                Button("刷新") { Task { await controller.retryMaterialScope() } }.font(.caption)
+            }
+        } else {
+            if let retained = controller.materialScope, let source = retained.sourceRunID {
+                HStack(alignment: .center, spacing: Spacing.tight) {
+                    Image(systemName: "link")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(retained.available ? "本对话参考资料" : "原参考资料已不可用")
+                            .font(.subheadline.weight(.medium))
+                        if referenceMaterialCount > 0 {
+                            Text(retainReferenceMaterials ? "本次发送后替换原保留资料" : "本次仅用新素材，原保留资料仍保留")
+                                .font(.caption).foregroundStyle(Color.secondaryLabel)
+                        } else if removeMaterialSource == source {
+                            Text("下次发送后移除引用，不删除历史")
+                                .font(.caption).foregroundStyle(Color.secondaryLabel)
+                        } else if retained.available {
+                            Text("已保留 \(retained.count) 份，后续继续使用，不重复上传")
+                                .font(.caption).foregroundStyle(Color.secondaryLabel)
+                            if let images = retained.imageCount, images > 0 {
+                                Text("含 \(images) 张已分析图片").font(.caption).foregroundStyle(Color.secondaryLabel)
+                            }
+                        } else {
+                            Text("请移除引用或用新资料替换").font(.caption).foregroundStyle(Color.secondaryLabel)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if referenceMaterialCount == 0 {
+                        Button(removeMaterialSource == source ? "取消移除" : "下次移除") {
+                            removeMaterialSource = removeMaterialSource == source ? nil : source
+                        }
+                        .font(.caption.weight(.medium))
+                        .disabled(!controller.canSubmitQuestion)
+                        .accessibilityIdentifier("ask.removeRetainedMaterials")
+                    }
+                }
+                .accessibilityIdentifier("ask.retainedMaterials")
+            }
+            if referenceMaterialCount > 0 {
+                Toggle(isOn: $retainReferenceMaterials) {
+                    Text(controller.materialScope?.sourceRunID == nil
+                         ? "在本对话中继续参考" : "替换本对话保留资料")
+                        .font(.subheadline)
+                }
+                .tint(Color.accentColor)
+                .disabled(!controller.canSubmitQuestion)
+                .accessibilityIdentifier("ask.retainMaterials")
+                Text("仅保留在当前对话，不会自动记为长期偏好。")
+                    .font(.caption).foregroundStyle(Color.secondaryLabel)
+            }
+        }
+    }
+
+    private func requestedMaterialScope(_ controller: DurableAskController) throws -> AskMaterialScopeCommand? {
+        guard controller.capabilities?.supportsAskMaterialScope == true else { return nil }
+        let previous = controller.materialScope?.sourceRunID
+        if referenceMaterialCount > 0 {
+            return retainReferenceMaterials
+                ? try AskMaterialScopeCommand(mode: .retain, expectedSource: previous) : nil
+        }
+        guard let previous else { return nil }
+        if removeMaterialSource == previous {
+            return try AskMaterialScopeCommand(mode: .clear, expectedSource: previous)
+        }
+        guard controller.materialScope?.available == true else {
+            throw DurableError.invalidRequest("Retained reference unavailable")
+        }
+        return try AskMaterialScopeCommand(mode: .reuse, expectedSource: previous)
+    }
+
     private var referenceMaterialCount: Int {
         documentMaterials.count + (referenceImage == nil ? 0 : 1)
     }
@@ -1160,13 +1259,20 @@ struct AskView<Tools: View>: View {
         if referenceMaterialCount > 0 {
             return durable?.capabilities?.supportsAskTextMaterials == true
                 && (referenceImage == nil || durable?.capabilities?.supportsAskImageMaterials == true)
-                && durable?.canSubmitQuestion == true && model.designBrief == nil
+                && durable?.canSubmitQuestion == true
+                && (model.designBrief == nil || durable?.capabilities?.supportsAskMaterialScope == true)
                 && model.baseOutfit == nil && !model.usesInspiration && model.canAsk
                 && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         if !attachments.isEmpty { return !model.isRestoring }
         if durable?.hasUnsettledSubmission == true { return false }
         if durable?.isDurableAskActive == true, durable?.canSubmitQuestion == false { return false }
+        if let durable, durable.capabilities?.supportsAskMaterialScope == true,
+           model.baseOutfit == nil, !model.usesInspiration,
+           let source = durable.materialScope?.sourceRunID,
+           durable.materialScope?.available != true, removeMaterialSource != source {
+            return false
+        }
         return model.canAsk && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -1187,8 +1293,9 @@ struct AskView<Tools: View>: View {
         if referenceMaterialCount > 0 {
             guard let durable, durable.capabilities?.supportsAskTextMaterials == true,
                   referenceImage == nil || durable.capabilities?.supportsAskImageMaterials == true,
-                  model.designBrief == nil, model.baseOutfit == nil, !model.usesInspiration else {
-                materialError = "请在普通对话中使用参考素材。"
+                  (model.designBrief == nil || durable.capabilities?.supportsAskMaterialScope == true),
+                  model.baseOutfit == nil, !model.usesInspiration else {
+                materialError = "当前设计入口暂不支持参考素材。"
                 return
             }
         }
@@ -1196,12 +1303,21 @@ struct AskView<Tools: View>: View {
            model.baseOutfit == nil, !model.usesInspiration {
             let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.count <= 2000, durable.canSubmitQuestion, model.canAsk else { return }
+            let scopeCommand: AskMaterialScopeCommand?
+            do {
+                scopeCommand = try requestedMaterialScope(durable)
+            } catch {
+                materialError = "保留资料已失效，请先移除引用或添加新资料。"
+                return
+            }
             let submissionGeneration = app.accountDataGeneration
             let priorRunID = durable.submittedTurn?.runID
             let submittedDocuments = documentMaterials
             let submittedMaterials = submittedDocuments.map(\.material)
             let submittedImage = referenceImage
-            if submittedDocuments.isEmpty && submittedImage == nil && draft == question { draft = "" }
+            if submittedDocuments.isEmpty && submittedImage == nil && scopeCommand == nil && draft == question {
+                draft = ""
+            }
             isTyping = false
             followsSubmittedTurn = true
             let initialConversationPrecondition: DomainPrecondition?
@@ -1216,7 +1332,8 @@ struct AskView<Tools: View>: View {
             Task {
                 let accepted = await durable.sendQuestion(
                     trimmed, initialConversationPrecondition: initialConversationPrecondition,
-                    textMaterials: submittedMaterials, referenceImage: submittedImage?.material
+                    textMaterials: submittedMaterials, referenceImage: submittedImage?.material,
+                    materialScope: scopeCommand
                 )
                 // A persisted ambiguous admission can be retried with its
                 // exact body. Don't leave those same documents in the composer
@@ -1224,12 +1341,17 @@ struct AskView<Tools: View>: View {
                 let persistedPending = durable.submittedTurn?.runID != priorRunID
                     && durable.submittedTurn?.question == trimmed
                     && durable.snapshot?.hasPendingRunIntent == true
-                if (accepted || persistedPending) && (!submittedDocuments.isEmpty || submittedImage != nil),
+                if (accepted || persistedPending)
+                    && (!submittedDocuments.isEmpty || submittedImage != nil || scopeCommand != nil),
                    app.accountDataGeneration == submissionGeneration, self.durable === durable {
                     let ids = Set(submittedDocuments.map(\.id))
                     documentMaterials.removeAll { ids.contains($0.id) }
                     if referenceImage?.id == submittedImage?.id { referenceImage = nil }
                     if draft == question { draft = "" }
+                    if !submittedDocuments.isEmpty || submittedImage != nil {
+                        retainReferenceMaterials = false
+                        removeMaterialSource = nil
+                    }
                     materialError = nil
                 }
             }

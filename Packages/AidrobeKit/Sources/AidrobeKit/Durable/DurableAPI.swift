@@ -145,6 +145,67 @@ public struct AskTextMaterial: Sendable, Equatable {
     }
 }
 
+/// One private source set retained by the owning Thread. No raw contents
+/// or material identifiers other than its exact confirmed source Run.
+public struct AskMaterialScopeSummary: Decodable, Sendable, Equatable {
+    public let sourceRunID: String?
+    public let available: Bool
+    public let count: Int
+    public let imageCount: Int?
+    public let pdfTextCount: Int?
+    public let pdfPartialCount: Int?
+    public let pdfOCRCount: Int?
+    public let docxTextCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case sourceRunID = "source_run_id"
+        case available, count
+        case imageCount = "image_count"
+        case pdfTextCount = "pdf_text_count"
+        case pdfPartialCount = "pdf_partial_count"
+        case pdfOCRCount = "pdf_ocr_count"
+        case docxTextCount = "docx_text_count"
+    }
+
+    func validate() throws {
+        if let sourceRunID { try DurableIdentifier.validate(sourceRunID) }
+        let images = imageCount ?? 0
+        let pdf = pdfTextCount ?? 0
+        let partial = pdfPartialCount ?? 0
+        let ocr = pdfOCRCount ?? 0
+        let word = docxTextCount ?? 0
+        guard (0...3).contains(count), (0...1).contains(images),
+              (0...count).contains(pdf), (0...pdf).contains(partial),
+              (0...pdf).contains(ocr), (0...count).contains(word),
+              images + pdf + word <= count,
+              available ? (sourceRunID != nil && count > 0) : count == 0 else {
+            throw DurableError.protocolViolation("Invalid material scope summary")
+        }
+    }
+}
+
+public struct AskMaterialScopeCommand: Sendable, Equatable {
+    public enum Mode: String, Sendable { case retain, reuse, clear }
+    public let mode: Mode
+    public let expectedSource: String?
+
+    public init(mode: Mode, expectedSource: String?) throws {
+        if let expectedSource { try DurableIdentifier.validate(expectedSource) }
+        guard mode == .retain || expectedSource != nil else {
+            throw DurableError.invalidRequest("Material source required")
+        }
+        self.mode = mode
+        self.expectedSource = expectedSource
+    }
+
+    var payload: JSONValue {
+        .object([
+            "version": .number(1), "mode": .string(mode.rawValue),
+            "expected_source": expectedSource.map(JSONValue.string) ?? .null
+        ])
+    }
+}
+
 /// Aidrobe product extension, gated independently of the frozen AG-UI profile.
 public struct AskHistoryBinding: Decodable, Sendable, Equatable {
     public let threadId: String
@@ -532,6 +593,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_docx_text/1")
     }
 
+    public var supportsAskMaterialScope: Bool {
+        supportsAskTextMaterials && capabilities.contains("aidrobe.ask_material_scope/1")
+    }
+
     public var supportsAskImageMaterials: Bool {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_image_materials/1")
     }
@@ -652,6 +717,17 @@ public struct DurableAPIClient: Sendable {
             throw DurableError.protocolViolation("Invalid Ask history binding")
         }
         return binding
+    }
+
+    public func getAskMaterialScope(threadId: String) async throws -> AskMaterialScopeSummary {
+        let encoded = try DurableIdentifier.encodePathSegment(threadId)
+        let request = try makeJSONRequest(
+            method: "GET", path: "/platform/v1/aidrobe/threads/\(encoded)/materials",
+            headers: ["Cache-Control": "no-cache"]
+        )
+        let summary: AskMaterialScopeSummary = try await sendJSON(request, expectedStatus: 200)
+        try summary.validate()
+        return summary
     }
 
     // 2. GET /platform/v1/tools

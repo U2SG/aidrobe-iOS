@@ -186,6 +186,8 @@ struct AskAssistantFeedback: Equatable {
                 switch latest?.errorCode {
                 case "material_vision_unusable": title = "没有识别到清晰的服饰细节，请换一张参考图。"
                 case "material_vision_unavailable": title = "图片暂时无法分析，未根据图片生成建议。"
+                case "material_scope_conflict", "material_scope_unavailable":
+                    title = "本对话参考资料已更改或失效，请重新确认。"
                 default: title = "这次没有完成，可以稍后再问。"
                 }
             }
@@ -628,6 +630,10 @@ struct AskExecutionDetails: Equatable {
                     if images == 0 && word == 0 { detail += "，供本次回答参考" }
                 }
                 if word > 0 { detail += "，含 \(word) 份 Word 正文" }
+                if content["reused"]?.boolValue == true {
+                    detail = detail.replacingOccurrences(of: "已准备", with: "已沿用", options: .anchored)
+                    return Row(id: id, title: "沿用本对话参考资料", status: detail)
+                }
                 return Row(id: id, title: "读取参考素材", status: detail)
             case "context_prepared":
                 guard let count = content["count"]?.intValue, (0...80).contains(count),

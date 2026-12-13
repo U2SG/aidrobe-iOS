@@ -73,6 +73,10 @@ final class DurableAskController {
     private let timingLogger = Logger(subsystem: "app.aidrobe.ios", category: "AskTiming")
     private(set) var availability: Availability = .unknown
     private(set) var capabilities: CapabilitiesResponse?
+    private(set) var materialScope: AskMaterialScopeSummary?
+    private(set) var isLoadingMaterialScope = false
+    private(set) var materialScopeError: String?
+    private var materialScopeToken = UUID()
     private(set) var snapshot: DurableSessionSnapshot?
     private(set) var focusedGarmentID: String?
     private(set) var focusRequestNonce = UUID()
@@ -259,7 +263,9 @@ final class DurableAskController {
 
     var canSubmitQuestion: Bool {
         guard isActiveAccount, isDurableAskCompatibleForSubmission, conversationLookupToken == nil,
-              !isSending, !isRetryingPending, !suppressesDomainWrites else { return false }
+              !isSending, !isRetryingPending, !suppressesDomainWrites, !isLoadingMaterialScope else { return false }
+        if capabilities?.supportsAskMaterialScope == true, activeThreadID != nil,
+           materialScope == nil, snapshot?.isThreadUnavailable != true { return false }
         if snapshot?.isThreadUnavailable == true { return true }
         return !hasUnsettledSubmission && !isResolvingAnswer && snapshot?.hasPendingRunIntent != true
             && activeInterruptedRun == nil && activeRuns.isEmpty
@@ -504,6 +510,7 @@ final class DurableAskController {
                 await newSession.invalidate()
                 return
             }
+            await refreshMaterialScope()
         } catch let DurableError.schemaDigestMismatch(_, actual) {
             guard isActiveAccount, session === newSession else { return }
             availability = .upgradeRequired(serverDigest: actual)
@@ -511,6 +518,42 @@ final class DurableAskController {
             guard isActiveAccount, session === newSession else { return }
             actionError = Self.displayMessage(for: error)
         }
+    }
+
+    func refreshMaterialScope() async {
+        guard isActiveAccount, capabilities?.supportsAskMaterialScope == true,
+              let threadID = activeThreadID, session != nil, snapshot?.isThreadUnavailable != true else { return }
+        let token = UUID()
+        let expectedAttachment = attachmentToken
+        materialScopeToken = token
+        isLoadingMaterialScope = true
+        materialScopeError = nil
+        defer {
+            if materialScopeToken == token { isLoadingMaterialScope = false }
+        }
+        do {
+            let summary = try await client.getAskMaterialScope(threadId: threadID)
+            guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+                  materialScopeToken == token else { return }
+            materialScope = summary
+        } catch {
+            guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+                  materialScopeToken == token else { return }
+            materialScope = nil
+            materialScopeError = "暂时无法核对本对话参考资料，请刷新。"
+        }
+    }
+
+    func retryMaterialScope() async {
+        await probeCapabilities()
+        await refreshMaterialScope()
+    }
+
+    private func resetMaterialScope() {
+        materialScopeToken = UUID()
+        materialScope = nil
+        materialScopeError = nil
+        isLoadingMaterialScope = false
     }
 
     func enterBackground() async {
@@ -532,6 +575,7 @@ final class DurableAskController {
         guard let currentSession = session else { return }
         do {
             try await currentSession.enterForeground()
+            await refreshMaterialScope()
         } catch let DurableError.schemaDigestMismatch(_, actual) {
             guard isActiveAccount, session === currentSession else { return }
             availability = .upgradeRequired(serverDigest: actual)
@@ -547,6 +591,7 @@ final class DurableAskController {
         attachmentToken = token
         if preservingAttachment == nil { conversationLookupToken = nil }
         historyBinding = nil
+        resetMaterialScope()
         let previousRunID = submittedTurn?.runID
         let pendingWrite = submissionPersistenceTask
         if !preservingSubmission {
@@ -600,6 +645,7 @@ final class DurableAskController {
         attachmentToken = UUID()
         conversationLookupToken = nil
         historyBinding = nil
+        resetMaterialScope()
         submittedTurn = nil
         runTiming = nil
         timingMessageIDs.removeAll()
@@ -647,9 +693,32 @@ final class DurableAskController {
         _ question: String,
         initialConversationPrecondition: DomainPrecondition? = nil,
         textMaterials: [AskTextMaterial] = [],
-        referenceImage: AskImageMaterial? = nil
+        referenceImage: AskImageMaterial? = nil,
+        materialScope scopeCommand: AskMaterialScopeCommand? = nil
     ) async -> Bool {
         guard canSubmitQuestion else { return false }
+        guard scopeCommand == nil || capabilities?.supportsAskMaterialScope == true else {
+            actionError = "当前服务暂不支持在对话中保留参考资料。"
+            return false
+        }
+        if capabilities?.supportsAskMaterialScope == true, activeThreadID != nil,
+           snapshot?.isThreadUnavailable != true {
+            let prior = materialScope
+            await refreshMaterialScope()
+            guard canSubmitQuestion, let current = materialScope, prior == current else {
+                actionError = "本对话参考资料状态已变化，请确认后重新发送。"
+                return false
+            }
+            if let scopeCommand, scopeCommand.expectedSource != current.sourceRunID {
+                actionError = "参考资料已更换，请重新确认。"
+                return false
+            }
+        }
+        if let scopeCommand, scopeCommand.expectedSource != nil,
+           (activeThreadID == nil || snapshot?.isThreadUnavailable == true) {
+            actionError = "原对话已不可用，请重新选择参考资料。"
+            return false
+        }
         guard textMaterials.isEmpty || capabilities?.supportsAskTextMaterials == true else {
             actionError = "当前服务暂不支持文档参考。"
             return false
@@ -715,13 +784,19 @@ final class DurableAskController {
             _ = try await currentSession.sendAsk(
                 question: trimmed, runId: runID,
                 initialConversationPrecondition: initialConversationPrecondition,
-                textMaterials: textMaterials, referenceImage: referenceImage
+                textMaterials: textMaterials, referenceImage: referenceImage, materialScope: scopeCommand
             )
             return isActiveAccount && submittedTurn?.runID == runID
         } catch DurableError.notFound {
             // Definitive 404: provision a new Thread, never replay an uncertain
             // admission. The visible question remains the same across recovery.
             guard isActiveAccount, session === currentSession, submittedTurn?.runID == runID else { return false }
+            if scopeCommand != nil {
+                submissionAdmissionFailed = true
+                resetMaterialScope()
+                actionError = "原对话参考资料不可用，请重新打开对话或选择新素材。"
+                return false
+            }
             if let staleConversationID = activeConversationID {
                 try? await storage.removeConversationBinding(
                     serverURL: serverURL.absoluteString,
@@ -747,7 +822,7 @@ final class DurableAskController {
                 _ = try await freshSession.sendAsk(
                     question: trimmed, runId: runID,
                     initialConversationPrecondition: initialConversationPrecondition,
-                    textMaterials: textMaterials, referenceImage: referenceImage
+                    textMaterials: textMaterials, referenceImage: referenceImage, materialScope: scopeCommand
                 )
                 return isActiveAccount && submittedTurn?.runID == runID
             } catch {
@@ -759,6 +834,16 @@ final class DurableAskController {
                 actionError = Self.displayMessage(for: error)
                 return false
             }
+        } catch let DurableError.conflict(failure) where
+            failure.code == "material_scope_conflict" || failure.code == "material_scope_unavailable" {
+            guard isActiveAccount, submittedTurn?.runID == runID else { return false }
+            let current = await currentSession.currentSnapshot()
+            guard isActiveAccount, session === currentSession, submittedTurn?.runID == runID else { return false }
+            applySnapshot(current)
+            submissionAdmissionFailed = !current.hasPendingRunIntent
+            await refreshMaterialScope()
+            actionError = "参考资料已更改或失效，请确认后重新发送。"
+            return false
         } catch let DurableError.preconditionMismatch(failure) {
             guard isActiveAccount, submittedTurn?.runID == runID else { return false }
             submissionAdmissionFailed = true
@@ -859,7 +944,16 @@ final class DurableAskController {
 
     private func applySnapshot(_ next: DurableSessionSnapshot) {
         guard isActiveAccount else { return }
+        let previousCommit = snapshot?.projection.domainCommit?.id
+        let hadActiveRun = snapshot?.projection.runs.values.contains { !$0.isTerminal } ?? false
         snapshot = next
+        if next.isThreadUnavailable {
+            resetMaterialScope()
+        } else if capabilities?.supportsAskMaterialScope == true,
+                  !next.hasPendingRunIntent, next.projection.runs.values.allSatisfy(\.isTerminal),
+                  hadActiveRun || previousCommit != next.projection.domainCommit?.id {
+            Task { [weak self] in await self?.refreshMaterialScope() }
+        }
         observeRunTiming(next)
         if case let .upgradeRequired(digest) = next.connectionState {
             availability = .upgradeRequired(serverDigest: digest)

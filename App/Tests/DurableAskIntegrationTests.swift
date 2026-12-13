@@ -426,6 +426,20 @@ final class DurableAskIntegrationTests: XCTestCase {
                        "已准备 2 份文本素材，含 1 份 PDF 文字层，其中 1 份未覆盖全部页面文字")
     }
 
+    func testRetainedMaterialEvidenceShowsReuseWithoutClaimingNewUpload() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/materials_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"materials_prepared","count":2,"image_count":1,"reused":true}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        let row = details.rows.first { $0.id == "fact|materials_prepared" }
+        XCTAssertEqual(row?.title, "沿用本对话参考资料")
+        XCTAssertEqual(row?.status, "已沿用 1 张参考图、1 份文本素材")
+    }
+
     func testWordAndScanEvidenceDisclosesOCRAndCoverage() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{
