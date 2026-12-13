@@ -1737,11 +1737,17 @@ final class DurableAskIntegrationTests: XCTestCase {
             storage: storage,
             configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1)
         )
+        let hydrated = XCTestExpectation(description: "Exact committed answer hydrated into the native timeline")
+        hydrated.assertForOverFulfill = true
         controller.onConfirmedConversation = { [weak controller] convID, ansID, response in
-            _ = await askModel.syncConfirmedConversation(
+            let applied = await askModel.syncConfirmedConversation(
                 convID, answerID: ansID, prefetched: response,
                 preferredEntryID: controller?.submittedTurn?.entryID
             )
+            XCTAssertEqual(convID, conversationID)
+            XCTAssertEqual(ansID, answerID)
+            XCTAssertTrue(applied, "Authenticated canonical response must update the timeline")
+            hydrated.fulfill()
         }
 
         await controller.probeCapabilities()
@@ -1866,9 +1872,14 @@ final class DurableAskIntegrationTests: XCTestCase {
             eventJSON: #"{"type":"RUN_FINISHED","threadId":"\#(threadID)","runId":"\#(runID)","outcome":{"type":"success"}}"#
         )
 
-        try await waitFor {
-            controller.resolvedAnswer?.text == canonicalAnswer && askModel.hasAnswered(sessionID: answerID)
-        }
+        // Wait on the actual hydration callback, not a three-second polling
+        // race on a loaded simulator. The callback verifies the exact answer
+        // identity and successful application before signalling completion.
+        let hydrationResult = await XCTWaiter.fulfillment(of: [hydrated], timeout: 15)
+        XCTAssertEqual(hydrationResult, .completed,
+                       "Terminal hydration failed: seq=\(controller.snapshot?.appliedSeq ?? -1), "
+                       + "error=\(controller.answerResolutionError ?? "none")")
+        XCTAssertTrue(askModel.hasAnswered(sessionID: answerID))
 
         // The terminal event unlocks one structured-data hydration for AskModel/history.
         XCTAssertEqual(controller.resolvedAnswer?.text, canonicalAnswer)
@@ -2581,22 +2592,29 @@ final class DurableAskIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    private func waitFor(timeout: TimeInterval = 3.0, _ predicate: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+    private func waitFor(
+        timeout: TimeInterval = 3.0, file: StaticString = #filePath, line: UInt = #line,
+        _ predicate: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while ContinuousClock.now < deadline {
             if predicate() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTFail("Timed out waiting for condition")
+        XCTAssertTrue(predicate(), "Timed out waiting for condition", file: file, line: line)
     }
 
     @MainActor
-    private func waitForAsync(timeout: TimeInterval = 3.0, _ predicate: () async -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+    private func waitForAsync(
+        timeout: TimeInterval = 3.0, file: StaticString = #filePath, line: UInt = #line,
+        _ predicate: () async -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while ContinuousClock.now < deadline {
             if await predicate() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTFail("Timed out waiting for async condition")
+        let satisfied = await predicate()
+        XCTAssertTrue(satisfied, "Timed out waiting for async condition", file: file, line: line)
     }
 }

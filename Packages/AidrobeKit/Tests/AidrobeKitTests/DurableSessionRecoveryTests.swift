@@ -28,6 +28,14 @@ private actor MockDurableHTTPTransport: HTTPTransport {
     var requests: [URLRequest] { requestsLog }
 }
 
+private actor MaterialAdmissionGate {
+    private var calls = 0
+    func firstAttempt() -> Bool {
+        calls += 1
+        return calls == 1
+    }
+}
+
 private actor MockDurableStreamingTransport: HTTPStreamingTransport {
     typealias Handler = @Sendable (URLRequest, Int) async throws -> (Int, [String: String], AsyncThrowingStream<Data, any Error>)
     private var requestsLog: [URLRequest] = []
@@ -173,6 +181,65 @@ private func waitUntil(
 
         await session.close()
         await streamControl.finish()
+    }
+
+    @Test func lostMaterialAdmissionRetriesExactOriginalDocumentParts() async throws {
+        let gen = "00000000-0000-4000-8000-000000000012"
+        let scope = DurableThreadScope(serverURLString: "https://api.aidrobe.test",
+                                       accountId: "material-owner", threadId: "t-material")
+        let storage = InMemoryDurableThreadStore()
+        try await storage.save(PersistedThreadRecord(scope: scope, threadGeneration: gen, appliedSeq: 0))
+        let material = try AskTextMaterial(bytes: Data("Dress code: formal.".utf8), mimeType: "text/plain")
+        let gate = MaterialAdmissionGate()
+        let http = MockDurableHTTPTransport { req in
+            guard req.url?.path == "/platform/v1/threads/t-material/runs" else {
+                return (404, [:], Data())
+            }
+            if await gate.firstAttempt() { throw URLError(.timedOut) }
+            let response = """
+            {"thread_id":"t-material","run_id":"material-run","status":"accepted","accepted_seq_id":"1",
+             "events_url":"/platform/v1/threads/t-material/events","snapshot_url":"/platform/v1/threads/t-material/snapshot",
+             "protocol_version":"1.0","delivery_profile":"durable/1"}
+            """
+            return (202, ["Content-Type": "application/json"], Data(response.utf8))
+        }
+        let streaming = MockDurableStreamingTransport { _, _ in
+            (200, durableSSEHeaders(generation: gen), AsyncThrowingStream { _ in })
+        }
+        let (api, _) = makeAPIClient(transport: http)
+        let client = DurableAPIClient(api: api, streamingTransport: streaming)
+        let session = DurableThreadSession(scope: scope, client: client, storage: storage,
+                                          configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1))
+        do {
+            _ = try await session.sendAsk(question: "Use this invitation.", runId: "material-run",
+                                          idempotencyKey: "stable-material", textMaterials: [material])
+            Issue.record("Expected transport timeout")
+        } catch DurableError.network {
+            // The exact body is saved before admission, including document bytes.
+        }
+        let saved = try #require(try await storage.load(scope: scope))
+        let intent = try #require(saved.pendingRunIntent)
+        let content = try #require(intent.requestBody["input"]?["messages"]?.arrayValue?.last?["content"]?.arrayValue)
+        #expect(content == [.object(["type": .string("text"), "text": .string("Use this invitation.")]),
+                            material.contentPart])
+        #expect(intent.runId == "material-run")
+        #expect(intent.idempotencyKey == "stable-material")
+        await session.close()
+
+        let resumed = DurableThreadSession(scope: scope, client: client, storage: storage,
+                                           configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1))
+        let accepted = try await resumed.retryPendingRunIntent()
+        #expect(accepted?.runId == "material-run")
+        let posts = (await http.requests).filter { $0.httpMethod == "POST" }
+        #expect(posts.count == 2)
+        let firstBody = try #require(posts.first?.httpBody)
+        let retryBody = try #require(posts.last?.httpBody)
+        #expect(try JSONValue.parse(String(decoding: firstBody, as: UTF8.self))
+                == JSONValue.parse(String(decoding: retryBody, as: UTF8.self)))
+        #expect(posts.first?.value(forHTTPHeaderField: "Idempotency-Key") == "stable-material")
+        #expect(posts.last?.value(forHTTPHeaderField: "Idempotency-Key") == "stable-material")
+        #expect(try await storage.load(scope: scope)?.pendingRunIntent == nil)
+        await resumed.close()
     }
 
     // D-27: New Thread allows concurrent POST run + GET after_seq=0 and catches up seq 1, 2.
