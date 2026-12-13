@@ -653,6 +653,11 @@ final class DurableAskController {
             actionError = "当前服务暂不支持文档参考。"
             return false
         }
+        guard !textMaterials.contains(where: { $0.pdfTextSource != nil })
+                || capabilities?.supportsAskPDFText == true else {
+            actionError = "当前服务暂不支持 PDF 文本参考。"
+            return false
+        }
         do {
             try AskTextMaterial.validate(textMaterials)
         } catch {

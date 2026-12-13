@@ -189,7 +189,10 @@ private func waitUntil(
                                        accountId: "material-owner", threadId: "t-material")
         let storage = InMemoryDurableThreadStore()
         try await storage.save(PersistedThreadRecord(scope: scope, threadGeneration: gen, appliedSeq: 0))
-        let material = try AskTextMaterial(bytes: Data("Dress code: formal.".utf8), mimeType: "text/plain")
+        let material = try AskTextMaterial(
+            bytes: Data("[PDF page 2]\nDress code: formal.".utf8), mimeType: "text/plain",
+            pdfTextSource: AskPDFTextSource(totalPages: 3, textPages: [2])
+        )
         let gate = MaterialAdmissionGate()
         let http = MockDurableHTTPTransport { req in
             guard req.url?.path == "/platform/v1/threads/t-material/runs" else {

@@ -46,6 +46,34 @@ public struct ThreadInfo: Decodable, Sendable, Equatable {
     }
 }
 
+/// Page coverage reported by the native PDF text extractor. This does not
+/// assert that the original page images or layout have been analyzed.
+public struct AskPDFTextSource: Sendable, Equatable {
+    public static let maxPages = 20
+    public let totalPages: Int
+    public let textPages: [Int]
+
+    public init(totalPages: Int, textPages: [Int]) throws {
+        guard (1...Self.maxPages).contains(totalPages), !textPages.isEmpty,
+              textPages.count <= totalPages, textPages == Array(Set(textPages)).sorted(),
+              textPages.allSatisfy({ (1...totalPages).contains($0) }) else {
+            throw DurableError.invalidRequest("Invalid PDF text page coverage")
+        }
+        self.totalPages = totalPages
+        self.textPages = textPages
+    }
+
+    public var isComplete: Bool { textPages.count == totalPages }
+
+    var metadata: JSONValue {
+        .object([
+            "version": .number(1),
+            "total_pages": .number(Double(totalPages)),
+            "text_pages": .array(textPages.map { .number(Double($0)) }),
+        ])
+    }
+}
+
 /// Bounded UTF-8 current-turn reference data over AG-UI document parts.
 public struct AskTextMaterial: Sendable, Equatable {
     public static let maxCount = 3
@@ -53,9 +81,11 @@ public struct AskTextMaterial: Sendable, Equatable {
     public static let maxCharacters = 6000
     public let bytes: Data
     public let mimeType: String
+    public let pdfTextSource: AskPDFTextSource?
 
-    public init(bytes: Data, mimeType: String) throws {
+    public init(bytes: Data, mimeType: String, pdfTextSource: AskPDFTextSource? = nil) throws {
         guard ["text/plain", "text/markdown", "text/csv"].contains(mimeType),
+              pdfTextSource == nil || mimeType == "text/plain",
               bytes.count <= Self.maxBytes, let decoded = String(data: bytes, encoding: .utf8),
               !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               decoded.unicodeScalars.count <= Self.maxCharacters,
@@ -64,6 +94,7 @@ public struct AskTextMaterial: Sendable, Equatable {
         }
         self.bytes = bytes
         self.mimeType = mimeType
+        self.pdfTextSource = pdfTextSource
     }
 
     public static func validate(_ materials: [Self]) throws {
@@ -77,13 +108,17 @@ public struct AskTextMaterial: Sendable, Equatable {
     }
 
     public var contentPart: JSONValue {
-        .object([
+        var part: [String: JSONValue] = [
             "type": .string("document"),
             "source": .object([
                 "type": .string("data"), "mimeType": .string(mimeType),
                 "value": .string(bytes.base64EncodedString())
             ])
-        ])
+        ]
+        if let pdfTextSource {
+            part["metadata"] = .object(["aidrobe_pdf_text": pdfTextSource.metadata])
+        }
+        return .object(part)
     }
 }
 
@@ -460,6 +495,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
 
     public var supportsAskTextMaterials: Bool {
         capabilities.contains("aidrobe.ask_text_materials/1")
+    }
+
+    public var supportsAskPDFText: Bool {
+        supportsAskTextMaterials && capabilities.contains("aidrobe.ask_pdf_text/1")
     }
 
     public var supportsObserveImport: Bool {

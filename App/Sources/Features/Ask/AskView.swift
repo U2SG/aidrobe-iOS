@@ -35,6 +35,8 @@ struct AskView<Tools: View>: View {
     @State private var attachments: [AskAttachment] = []
     @State private var documentMaterials: [AskComposerDocument] = []
     @State private var showsDocumentPicker = false
+    @State private var documentPickerGeneration: UUID?
+    @State private var documentReadToken: UUID?
     @State private var materialError: String?
     @FocusState private var isTyping: Bool
     private let tools: Tools
@@ -59,11 +61,19 @@ struct AskView<Tools: View>: View {
         .toolbar(.hidden, for: .navigationBar)
         .fileImporter(
             isPresented: $showsDocumentPicker,
-            allowedContentTypes: [.plainText, .commaSeparatedText, UTType(filenameExtension: "md") ?? .plainText],
+            allowedContentTypes: allowedDocumentTypes,
             allowsMultipleSelection: true
         ) { result in
+            // The picker can return after sign-out or a conversation change.
+            // Admit its result only for the composer/account that opened it.
+            guard let generation = documentPickerGeneration,
+                  generation == app.accountDataGeneration else { return }
+            documentPickerGeneration = nil
             switch result {
-            case let .success(urls): attachDocuments(urls)
+            case let .success(urls):
+                let token = UUID()
+                documentReadToken = token
+                Task { await attachDocuments(urls, token: token, generation: generation) }
             case .failure: materialError = "无法读取文件，请重新选择。"
             }
         }
@@ -204,6 +214,8 @@ struct AskView<Tools: View>: View {
         draft = ""
         attachments = []
         documentMaterials = []
+        documentPickerGeneration = nil
+        documentReadToken = nil
         materialError = nil
         showsDocumentPicker = false
         passedTurns = []
@@ -678,6 +690,8 @@ struct AskView<Tools: View>: View {
         draft = ""
         attachments = []
         documentMaterials = []
+        documentPickerGeneration = nil
+        documentReadToken = nil
         materialError = nil
         showsDocumentPicker = false
         pickerItems = []
@@ -823,11 +837,18 @@ struct AskView<Tools: View>: View {
                         ForEach(documentMaterials) { document in
                             HStack(spacing: 6) {
                                 Image(systemName: "doc.text")
-                                Text(document.name).lineLimit(1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(document.name).lineLimit(1)
+                                    if let source = document.material.pdfTextSource {
+                                        Text("文字层 · \(source.textPages.count)/\(source.totalPages) 页")
+                                            .foregroundStyle(Color.secondaryLabel)
+                                    }
+                                }
                                 Button {
                                     documentMaterials.removeAll { $0.id == document.id }
                                 } label: { Image(systemName: "xmark.circle.fill") }
                                 .buttonStyle(.plain)
+                                .disabled(documentReadToken != nil)
                                 .accessibilityLabel("移除参考文档")
                             }
                             .font(.caption)
@@ -838,6 +859,18 @@ struct AskView<Tools: View>: View {
                 .scrollIndicators(.hidden)
                 Text("文档仅供本次回答参考，不会自动记为偏好。")
                     .font(.caption).foregroundStyle(Color.secondaryLabel)
+                if documentMaterials.contains(where: { $0.material.pdfTextSource != nil }) {
+                    Text("PDF 仅提取文字层，图片、扫描页和排版未读取。")
+                        .font(.caption).foregroundStyle(Color.secondaryLabel)
+                }
+            }
+            if documentReadToken != nil {
+                HStack(spacing: Spacing.tight) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取参考文档…").font(.caption)
+                }
+                .foregroundStyle(Color.secondaryLabel)
+                .accessibilityIdentifier("ask.readingDocuments")
             }
             if let materialError {
                 Text(materialError).font(.footnote).foregroundStyle(Color.danger)
@@ -854,19 +887,23 @@ struct AskView<Tools: View>: View {
                     .buttonStyle(.glass)
                     .buttonBorderShape(.circle)
                     .controlSize(.large)
-                    .disabled(attachments.count >= Self.maxAttachments || model.isRestoring || !documentMaterials.isEmpty)
+                    .disabled(attachments.count >= Self.maxAttachments || model.isRestoring
+                              || !documentMaterials.isEmpty || documentReadToken != nil)
                     .accessibilityLabel("从照片添加衣物")
                     .accessibilityIdentifier("ask.attachPhotos")
                     if durable?.capabilities?.supportsAskTextMaterials == true,
                        model.baseOutfit == nil, !model.usesInspiration, model.designBrief == nil {
-                        Button { showsDocumentPicker = true } label: {
+                        Button {
+                            documentPickerGeneration = app.accountDataGeneration
+                            showsDocumentPicker = true
+                        } label: {
                             Image(systemName: "doc.badge.plus").frame(width: 22, height: 22)
                         }
                         .buttonStyle(.glass)
                         .buttonBorderShape(.circle)
                         .controlSize(.large)
                         .disabled(!attachments.isEmpty || documentMaterials.count >= AskTextMaterial.maxCount
-                                  || model.isRestoring || durable?.canSubmitQuestion != true)
+                                  || model.isRestoring || documentReadToken != nil || durable?.canSubmitQuestion != true)
                         .accessibilityLabel("添加参考文档")
                         .accessibilityIdentifier("ask.attachDocuments")
                     }
@@ -950,48 +987,67 @@ struct AskView<Tools: View>: View {
     private func attach(_ items: [PhotosPickerItem]) async {
         let generation = app.accountDataGeneration
         for item in items {
-            guard attachments.count < Self.maxAttachments, documentMaterials.isEmpty,
+            guard attachments.count < Self.maxAttachments, documentMaterials.isEmpty, documentReadToken == nil,
                   loadedAccountGeneration == generation, app.accountDataGeneration == generation else { break }
             if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                guard documentMaterials.isEmpty, loadedAccountGeneration == generation,
+                guard documentMaterials.isEmpty, documentReadToken == nil, loadedAccountGeneration == generation,
                       app.accountDataGeneration == generation else { return }
                 attachments.append(AskAttachment(image: image))
             }
         }
     }
 
-    private func attachDocuments(_ urls: [URL]) {
-        guard attachments.isEmpty, loadedAccountGeneration == app.accountDataGeneration,
-              model?.isRestoring == false, durable?.capabilities?.supportsAskTextMaterials == true else { return }
-        var next = documentMaterials
+    private var allowedDocumentTypes: [UTType] {
+        var types: [UTType] = [.plainText, .commaSeparatedText, UTType(filenameExtension: "md") ?? .plainText]
+        if durable?.capabilities?.supportsAskPDFText == true { types.append(.pdf) }
+        return types
+    }
+
+    private func attachDocuments(_ urls: [URL], token: UUID, generation: UUID) async {
+        guard documentReadToken == token else { return }
+        defer { if documentReadToken == token { documentReadToken = nil } }
+        guard attachments.isEmpty, loadedAccountGeneration == generation,
+              app.accountDataGeneration == generation, model?.isRestoring == false,
+              durable?.capabilities?.supportsAskTextMaterials == true else { return }
+        guard documentMaterials.count + urls.count <= AskTextMaterial.maxCount else {
+            materialError = "最多选择 3 份参考文档。"
+            return
+        }
+        let original = documentMaterials
+        let allowPDF = durable?.capabilities?.supportsAskPDFText == true
+        materialError = nil
         do {
-            for url in urls {
-                guard next.count < AskTextMaterial.maxCount else {
-                    throw DurableError.invalidRequest("Too many documents")
+            let next = try await Task.detached(priority: .userInitiated) {
+                var next = original
+                for url in urls {
+                    try Task.checkCancellation()
+                    next.append(AskComposerDocument(
+                        name: url.lastPathComponent,
+                        material: try AskDocumentReader.read(url, allowPDF: allowPDF)
+                    ))
                 }
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                let bytes = try handle.read(upToCount: AskTextMaterial.maxBytes + 1) ?? Data()
-                let mime: String = switch url.pathExtension.lowercased() {
-                case "md", "markdown": "text/markdown"
-                case "csv": "text/csv"
-                case "txt": "text/plain"
-                default: ""
-                }
-                let material = try AskTextMaterial(bytes: bytes, mimeType: mime)
-                next.append(AskComposerDocument(name: url.lastPathComponent, material: material))
-            }
-            try AskTextMaterial.validate(next.map(\.material))
+                try AskTextMaterial.validate(next.map(\.material))
+                return next
+            }.value
+            guard documentReadToken == token, app.accountDataGeneration == generation,
+                  loadedAccountGeneration == generation, attachments.isEmpty else { return }
             documentMaterials = next
-            materialError = nil
         } catch {
-            materialError = "请选择 UTF-8 TXT、Markdown 或 CSV；最多 3 份、合计 16 KB / 6000 字符。"
+            guard documentReadToken == token, app.accountDataGeneration == generation else { return }
+            switch error as? AskDocumentReadError {
+            case .noPDFText: materialError = "这个 PDF 没有可读取的文字层，扫描件暂不支持。"
+            case .encryptedPDF: materialError = "暂不支持加密 PDF。"
+            case .tooManyPages: materialError = "PDF 最多 20 页，请选择需要参考的页面。"
+            case .tooLarge: materialError = "PDF 原件最多 10 MB；文本文件最多 16 KB。"
+            case .unreadablePDF: materialError = "无法读取这个 PDF。"
+            case .tooMuchText: materialError = "PDF 文字超出本次参考限制，请选择较少的页面。"
+            default: materialError = "请选择可读取的文档；合计 16 KB / 6000 字符，最多 3 份。"
+            }
         }
     }
 
     private func canSend(_ model: AskModel) -> Bool {
+        guard documentReadToken == nil else { return false }
         if !documentMaterials.isEmpty {
             return durable?.capabilities?.supportsAskTextMaterials == true
                 && durable?.canSubmitQuestion == true && model.designBrief == nil
@@ -1005,6 +1061,7 @@ struct AskView<Tools: View>: View {
     }
 
     private func send(_ question: String, _ model: AskModel) {
+        guard documentReadToken == nil else { return }
         guard attachments.isEmpty || documentMaterials.isEmpty else {
             materialError = "请分别发送衣物照片与参考文档。"
             return
@@ -1029,6 +1086,7 @@ struct AskView<Tools: View>: View {
             let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.count <= 2000, durable.canSubmitQuestion, model.canAsk else { return }
             let submissionGeneration = app.accountDataGeneration
+            let priorRunID = durable.submittedTurn?.runID
             let submittedDocuments = documentMaterials
             let submittedMaterials = submittedDocuments.map(\.material)
             if submittedDocuments.isEmpty && draft == question { draft = "" }
@@ -1048,7 +1106,13 @@ struct AskView<Tools: View>: View {
                     trimmed, initialConversationPrecondition: initialConversationPrecondition,
                     textMaterials: submittedMaterials
                 )
-                if accepted && !submittedDocuments.isEmpty,
+                // A persisted ambiguous admission can be retried with its
+                // exact body. Don't leave those same documents in the composer
+                // where a later successful retry could accidentally be sent again.
+                let persistedPending = durable.submittedTurn?.runID != priorRunID
+                    && durable.submittedTurn?.question == trimmed
+                    && durable.snapshot?.hasPendingRunIntent == true
+                if (accepted || persistedPending) && !submittedDocuments.isEmpty,
                    app.accountDataGeneration == submissionGeneration, self.durable === durable {
                     let ids = Set(submittedDocuments.map(\.id))
                     documentMaterials.removeAll { ids.contains($0.id) }
@@ -1325,7 +1389,7 @@ private struct AskPackingRoute: Hashable {
     let listID: String
 }
 
-private struct AskComposerDocument: Identifiable {
+private struct AskComposerDocument: Identifiable, Sendable {
     let id = UUID()
     let name: String
     let material: AskTextMaterial

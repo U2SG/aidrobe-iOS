@@ -397,6 +397,19 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertThrowsError(try AskTextMaterial(bytes: Data([0xff]), mimeType: "text/plain"))
     }
 
+    func testPDFMaterialEvidenceDisclosesIncompleteTextCoverage() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/materials_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"materials_prepared","count":2,"pdf_text_count":1,"pdf_partial_count":1}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertEqual(details.rows.first { $0.id == "fact|materials_prepared" }?.status,
+                       "已准备 2 份文本素材，含 1 份 PDF 文字层，其中 1 份未覆盖全部页面文字")
+    }
+
     func testExecutionDetailsUseRecordedDecisionEvidenceWithoutInventingSuccess() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{

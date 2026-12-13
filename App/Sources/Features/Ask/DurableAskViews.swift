@@ -575,6 +575,14 @@ struct AskExecutionDetails: Equatable {
             switch stage {
             case "materials_prepared":
                 guard let count = content["count"]?.intValue, (1...3).contains(count) else { return nil }
+                if content["pdf_text_count"] != nil || content["pdf_partial_count"] != nil {
+                    guard let pdf = content["pdf_text_count"]?.intValue, (1...count).contains(pdf),
+                          let partial = content["pdf_partial_count"]?.intValue, (0...pdf).contains(partial)
+                    else { return nil }
+                    var detail = "已准备 \(count) 份文本素材，含 \(pdf) 份 PDF 文字层"
+                    if partial > 0 { detail += "，其中 \(partial) 份未覆盖全部页面文字" }
+                    return Row(id: id, title: "读取参考素材", status: detail)
+                }
                 return Row(id: id, title: "读取参考素材", status: "已准备 \(count) 份文本素材，供本次回答参考")
             case "context_prepared":
                 guard let count = content["count"]?.intValue, (0...80).contains(count),
