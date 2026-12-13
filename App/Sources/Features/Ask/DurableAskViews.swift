@@ -569,7 +569,7 @@ struct AskExecutionDetails: Equatable {
         let categoryOrder = ["top", "bottom", "outerwear", "dress", "shoes"]
         let stages: [(String, String?)] = [
             ("image_observed", nil), ("reference_comparison", nil),
-            ("materials_prepared", nil), ("context_prepared", nil), ("wardrobe_search", nil)
+            ("materials_prepared", nil), ("context_prepared", nil), ("candidate_shortlist", nil), ("wardrobe_search", nil)
         ]
             + categoryOrder.map { ("wardrobe_search", Optional($0)) }
             + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked"].map { ($0, nil) }
@@ -701,6 +701,14 @@ struct AskExecutionDetails: Equatable {
                 if preferenceCount > 0 { sources.append("\(preferenceCount) 条偏好线索") }
                 if hasHistory { sources.append("此前对话") }
                 return Row(id: id, title: "理解你的情况", status: "本次上下文：" + sources.joined(separator: "、"))
+            case "candidate_shortlist":
+                guard let count = content["count"]?.intValue, (0...18).contains(count),
+                      let feasible = content["feasible_count"]?.intValue, (0...4).contains(feasible),
+                      feasible == 0 || count >= 2 else { return nil }
+                let detail = feasible == 0
+                    ? "本次筛选 \(count) 件候选，尚未形成符合计划的初步搭配"
+                    : "本次筛选 \(count) 件候选，形成 \(feasible) 组初步搭配，仍需逐套核实"
+                return Row(id: id, title: "缩小候选范围", status: detail)
             case "wardrobe_search":
                 guard let count = content["count"]?.intValue, (0...20).contains(count),
                       let criteria = labels(content["filters"], filters) else { return nil }

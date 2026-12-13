@@ -498,6 +498,30 @@ final class DurableAskIntegrationTests: XCTestCase {
                        "已准备 1 张参考图、2 份文本素材，含 1 份 PDF 文字（1 份含 OCR，识别可能有误），其中 1 份未覆盖全部页面文字，含 1 份 Word 正文")
     }
 
+    func testSampledCandidateShortlistIsNotAnApproval() throws {
+        let json = #"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/candidate_shortlist":{"activityType":"aidrobe.ask_evidence","content":{"stage":"candidate_shortlist","count":18,"feasible_count":4}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#
+        func details(_ payload: String) throws -> AskExecutionDetails {
+            let runtime = try JSONValue.parse(payload)
+            return try XCTUnwrap(AskExecutionDetails(
+                runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+            ))
+        }
+        let actual = try details(json)
+        let row = try XCTUnwrap(actual.rows.first { $0.id == "fact|candidate_shortlist" })
+        XCTAssertEqual(row.title, "缩小候选范围")
+        XCTAssertEqual(row.status, "本次筛选 18 件候选，形成 4 组初步搭配，仍需逐套核实")
+        XCTAssertNil(actual.rows.first { $0.id == "fact|candidate_validated" })
+        let empty = try details(json.replacingOccurrences(of: #""feasible_count":4"#, with: #""feasible_count":0"#))
+        XCTAssertEqual(empty.rows.first { $0.id == "fact|candidate_shortlist" }?.status,
+                       "本次筛选 18 件候选，尚未形成符合计划的初步搭配")
+        let invalid = try details(json.replacingOccurrences(of: #""count":18"#, with: #""count":19"#))
+        XCTAssertNil(invalid.rows.first { $0.id == "fact|candidate_shortlist" })
+    }
+
     func testExecutionDetailsUseRecordedDecisionEvidenceWithoutInventingSuccess() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{
