@@ -577,15 +577,27 @@ private func waitUntil(
             configuration: .init(acceptPreference: .sseOnly, baseReconnectDelay: .milliseconds(10), maxReconnectDelay: .milliseconds(20), maxReconnectAttempts: 3)
         )
 
+        // Observe published transitions rather than polling: unavailable can
+        // legitimately be followed by reconnecting before the next poll.
+        let updates = await session.updates()
         try await session.open()
-        try await waitUntil {
-            if case let .unavailable(code, _) = await session.currentSnapshot().connectionState {
-                return code == "ledger_unavailable"
+        let observed = try await withThrowingTaskGroup(of: DurableSessionSnapshot?.self) { group in
+            group.addTask {
+                for await snapshot in updates {
+                    if case let .unavailable(code, _) = snapshot.connectionState, code == "ledger_unavailable" {
+                        return snapshot
+                    }
+                }
+                return nil
             }
-            return false
+            group.addTask {
+                try await Task.sleep(for: .seconds(10))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
         }
-
-        let snap = await session.currentSnapshot()
+        let snap = try #require(observed)
         #expect(snap.appliedSeq == 3)
         let requests = await http.requests
         #expect(requests.contains { $0.url?.path == "/platform/v1/threads/t-503/replay" })
