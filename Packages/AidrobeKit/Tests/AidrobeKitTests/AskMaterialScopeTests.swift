@@ -37,4 +37,31 @@ import Testing
             #expect(throws: (any Error).self) { try bad.validate() }
         }
     }
+
+    @Test func validatesMaterialHistoryAndExactRevocationReceipt() throws {
+        let payload = #"""
+        {"sources":[
+          {"input_run_id":"old-source","created_at":"2026-12-13T10:00:00.123456+00:00",
+           "count":3,"image_count":2,"state":"retained","is_current":true},
+          {"input_run_id":"removed","created_at":"2026-12-12T10:00:00+00:00",
+           "count":1,"image_count":0,"state":"revoked","is_current":false}
+        ],"next_before_run_id":null}
+        """#
+        let page = try JSONDecoder().decode(AskMaterialHistoryPage.self, from: Data(payload.utf8))
+        try page.validate()
+        #expect(page.sources.count == 2)
+        #expect(page.sources[0].date != nil)
+        #expect(page.sources[1].state == .revoked)
+        let wrong = try JSONDecoder().decode(AskMaterialHistoryPage.self, from: Data(
+            payload.replacingOccurrences(of: #""count":3"#, with: #""count":4"#).utf8
+        ))
+        #expect(throws: (any Error).self) { try wrong.validate() }
+        let receipt = try JSONDecoder().decode(AskMaterialRevocationReceipt.self, from: Data(
+            #"{"input_run_id":"old-source","revoked":true,"source_run_id":"new-source"}"#.utf8
+        ))
+        try receipt.validate(expected: "old-source")
+        #expect(throws: (any Error).self) { try receipt.validate(expected: "different") }
+        #expect(receipt.sourceRunID == "new-source")
+    }
+
 }

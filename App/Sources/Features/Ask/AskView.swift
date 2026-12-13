@@ -19,6 +19,7 @@ struct AskView<Tools: View>: View {
     @State private var shopping: AskShoppingPresentation?
     @State private var purchaseToReveal: (conversationID: String, decisionID: String)?
     @State private var showsHistory = false
+    @State private var showsMaterialHistory = false
     @State private var showsCurrentOutfit = true
     @State private var scrollPosition = ScrollPosition(idType: AskScrollTarget.self)
     /// Turns whose question has scrolled up to the pinned bar.
@@ -122,6 +123,11 @@ struct AskView<Tools: View>: View {
                 }
             }
         }
+        .sheet(isPresented: $showsMaterialHistory) {
+            if let durable {
+                AskMaterialHistorySheet(controller: durable)
+            }
+        }
         .sheet(item: $tripSheet, onDismiss: {
             Task { await model?.refreshSavedDesign() }
         }) { presentation in
@@ -213,6 +219,9 @@ struct AskView<Tools: View>: View {
             .onChange(of: referenceMaterialCount) { _, count in
                 if count == 0 { retainReferenceMaterials = false }
             }
+            .onChange(of: durable?.activeThreadID) { _, _ in
+                showsMaterialHistory = false
+            }
             .onChange(of: durable?.materialScope?.sourceRunID) { _, source in
                 if removeMaterialSource != source { removeMaterialSource = nil }
             }
@@ -238,6 +247,7 @@ struct AskView<Tools: View>: View {
         documentMaterials = []
         retainReferenceMaterials = false
         removeMaterialSource = nil
+        showsMaterialHistory = false
         referenceImages = []
         referencePickerItem = nil
         referencePickerGeneration = nil
@@ -720,6 +730,7 @@ struct AskView<Tools: View>: View {
         documentMaterials = []
         retainReferenceMaterials = false
         removeMaterialSource = nil
+        showsMaterialHistory = false
         referenceImages = []
         referencePickerItem = nil
         referencePickerGeneration = nil
@@ -1126,7 +1137,7 @@ struct AskView<Tools: View>: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if referenceMaterialCount == 0 {
+                    if referenceMaterialCount == 0 && controller.capabilities?.supportsAskMaterialLifecycle != true {
                         Button(removeMaterialSource == source ? "取消移除" : "下次移除") {
                             removeMaterialSource = removeMaterialSource == source ? nil : source
                         }
@@ -1136,6 +1147,19 @@ struct AskView<Tools: View>: View {
                     }
                 }
                 .accessibilityIdentifier("ask.retainedMaterials")
+            }
+            if controller.capabilities?.supportsAskMaterialLifecycle == true,
+               controller.activeThreadID != nil,
+               controller.activeConversationID != nil || controller.materialScope?.sourceRunID != nil {
+                Button {
+                    showsMaterialHistory = true
+                } label: {
+                    Label("管理参考资料", systemImage: "folder")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .accessibilityIdentifier("ask.manageReferenceMaterials")
             }
             if referenceMaterialCount > 0 {
                 Toggle(isOn: $retainReferenceMaterials) {
@@ -1638,6 +1662,138 @@ private struct AskLoadKey: Equatable {
 
 private struct AskPackingRoute: Hashable {
     let listID: String
+}
+
+/// The history is source metadata only. Removing a source revokes future
+/// access, not historical generated answers or archived physical bytes.
+private struct AskMaterialHistorySheet: View {
+    let controller: DurableAskController
+    @Environment(\.dismiss) private var dismiss
+    @State private var sourceToRevoke: String?
+    @State private var showsConfirmation = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if let scope = controller.materialScope, let input = scope.inputRunID {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(scope.available ? "本对话保留资料" : "当前引用已失效")
+                                    .font(.subheadline.weight(.medium))
+                                if scope.available {
+                                    Text(materialLabel(count: scope.count, images: scope.imageCount ?? 0))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            revokeButton("撤销当前引用", input)
+                        }
+                    } else if controller.isLoadingMaterialScope || controller.isRevokingMaterial {
+                        ProgressView()
+                    } else if let error = controller.materialScopeError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                        Button("刷新引用") { Task { await controller.refreshMaterialScope() } }
+                    } else {
+                        Text("没有保留中的参考资料").foregroundStyle(.secondary)
+                    }
+                    Text("替换资料时，可在下一次添加新素材后选择保留。撤销无需发送消息，不会调用 AI。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text("当前引用")
+                }
+                Section {
+                    if let error = controller.materialHistoryError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                        Button("刷新") { Task { await controller.refreshMaterialHistory() } }
+                    }
+                    if controller.isLoadingMaterialHistory && controller.materialHistory.isEmpty {
+                        ProgressView()
+                    } else if controller.materialHistory.isEmpty && controller.materialHistoryError == nil {
+                        Text("暂无历史资料").foregroundStyle(.secondary)
+                    }
+                    ForEach(controller.materialHistory) { source in
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(materialLabel(count: source.count, images: source.imageCount))
+                                    .font(.subheadline.weight(.medium))
+                                if let date = source.date {
+                                    Text(date.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Text(stateLabel(source.state)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if source.state != .revoked {
+                                revokeButton("撤销", source.id)
+                            }
+                        }
+                    }
+                    if controller.materialHistoryNext != nil {
+                        Button {
+                            Task { await controller.refreshMaterialHistory(append: true) }
+                        } label: {
+                            if controller.isLoadingMaterialHistory { ProgressView() }
+                            else { Text("加载更多") }
+                        }
+                        .disabled(controller.isLoadingMaterialHistory || controller.isRevokingMaterial)
+                    }
+                } header: {
+                    Text("历史素材")
+                } footer: {
+                    Text("这里只显示素材来源、时间和数量。撤销后不再用于后续回答或恢复；已生成的历史回答仍保留，不等同于物理删除文件。")
+                }
+            }
+            .navigationTitle("参考资料")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .refreshable {
+                await controller.refreshMaterialScope()
+                await controller.refreshMaterialHistory()
+            }
+            .task {
+                await controller.refreshMaterialScope()
+                await controller.refreshMaterialHistory()
+            }
+            .confirmationDialog("撤销此来源？", isPresented: $showsConfirmation,
+                                titleVisibility: .visible, presenting: sourceToRevoke) { source in
+                Button("撤销引用", role: .destructive) {
+                    Task { await controller.revokeMaterial(inputRunID: source) }
+                }
+            } message: { _ in
+                Text("该来源将不能再参与后续设计或中断恢复。历史回答不会删除。")
+            }
+        }
+    }
+
+    private func revokeButton(_ title: String, _ source: String) -> some View {
+        Button(title, role: .destructive) {
+            sourceToRevoke = source
+            showsConfirmation = true
+        }
+        .font(.caption.weight(.medium))
+        .buttonStyle(.borderless)
+        .disabled(!controller.canManageMaterialReferences)
+    }
+
+    private func materialLabel(count: Int, images: Int) -> String {
+        if images == 0 { return "\(count) 份文档" }
+        if images == count { return "\(images) 张图片" }
+        return "\(images) 张图片 · \(count - images) 份文档"
+    }
+
+    private func stateLabel(_ state: AskMaterialHistoryEntry.State) -> String {
+        switch state {
+        case .retained: return "当前引用"
+        case .historical: return "历史素材"
+        case .revoked: return "已撤销引用"
+        case .reset: return "记忆清除后失效"
+        }
+    }
 }
 
 private struct AskComposerReferenceImage: Identifiable, Sendable {

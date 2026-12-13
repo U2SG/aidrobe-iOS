@@ -270,6 +270,39 @@ private func waitUntil(
         await resumed.close()
     }
 
+    @Test func materialHistoryRevocationUsesExactSourceAndDoesNotPostAsk() async throws {
+        let generation = "00000000-0000-4000-8000-000000000012"
+        let http = MockDurableHTTPTransport { req in
+            if req.url?.path == "/platform/v1/aidrobe/threads/materials/materials/history" {
+                let body = #"{"sources":[{"input_run_id":"source","created_at":"2026-12-13T10:00:00+00:00","count":1,"image_count":0,"state":"historical","is_current":false}],"next_before_run_id":null}"#
+                return (200, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            if req.url?.path == "/platform/v1/aidrobe/threads/materials/materials/revoke" {
+                let body = #"{"input_run_id":"source","revoked":true,"source_run_id":"replacement"}"#
+                return (200, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            return (404, [:], Data())
+        }
+        let (api, _) = makeAPIClient(transport: http)
+        let client = DurableAPIClient(api: api)
+        let page = try await client.listAskMaterialHistory(threadId: "materials", beforeRunID: "a+b")
+        #expect(page.sources.map(\.id) == ["source"])
+        let receipt = try await client.revokeAskMaterial(
+            threadId: "materials", inputRunID: "source", threadGeneration: generation
+        )
+        #expect(receipt.revoked && receipt.sourceRunID == "replacement")
+        let requests = await http.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].httpMethod == "GET")
+        #expect(URLComponents(url: requests[0].url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first?.value == "a+b")
+        #expect(requests[1].httpMethod == "POST")
+        #expect(requests[1].value(forHTTPHeaderField: "X-Durable-Thread-Generation") == generation)
+        let body = try #require(requests[1].httpBody)
+        #expect(try JSONValue.parse(String(decoding: body, as: UTF8.self)) == .object(["input_run_id": .string("source")]))
+        #expect(!requests.contains { $0.url?.path.hasSuffix("/runs") == true })
+    }
+
     // D-27: New Thread allows concurrent POST run + GET after_seq=0 and catches up seq 1, 2.
     @Test func d27NewThreadCatchesUpEarlyEventsFromCursorZero() async throws {
         let gen = "00000000-0000-4000-8000-000000000099"

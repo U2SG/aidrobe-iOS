@@ -77,6 +77,13 @@ final class DurableAskController {
     private(set) var isLoadingMaterialScope = false
     private(set) var materialScopeError: String?
     private var materialScopeToken = UUID()
+    private(set) var materialHistory: [AskMaterialHistoryEntry] = []
+    private(set) var materialHistoryNext: String?
+    private(set) var isLoadingMaterialHistory = false
+    private(set) var isRevokingMaterial = false
+    private(set) var materialHistoryError: String?
+    private var materialHistoryToken = UUID()
+    private var materialRevocationToken = UUID()
     private(set) var snapshot: DurableSessionSnapshot?
     private(set) var focusedGarmentID: String?
     private(set) var focusRequestNonce = UUID()
@@ -263,7 +270,8 @@ final class DurableAskController {
 
     var canSubmitQuestion: Bool {
         guard isActiveAccount, isDurableAskCompatibleForSubmission, conversationLookupToken == nil,
-              !isSending, !isRetryingPending, !suppressesDomainWrites, !isLoadingMaterialScope else { return false }
+              !isSending, !isRetryingPending, !suppressesDomainWrites, !isLoadingMaterialScope,
+              !isRevokingMaterial else { return false }
         if capabilities?.supportsAskMaterialScope == true, activeThreadID != nil,
            materialScope == nil, snapshot?.isThreadUnavailable != true { return false }
         if snapshot?.isThreadUnavailable == true { return true }
@@ -520,7 +528,8 @@ final class DurableAskController {
         }
     }
 
-    func refreshMaterialScope() async {
+    func refreshMaterialScope(allowDuringRevocation: Bool = false) async {
+        guard !isRevokingMaterial || allowDuringRevocation else { return }
         guard isActiveAccount, capabilities?.supportsAskMaterialScope == true,
               let threadID = activeThreadID, session != nil, snapshot?.isThreadUnavailable != true else { return }
         let token = UUID()
@@ -549,8 +558,95 @@ final class DurableAskController {
         await refreshMaterialScope()
     }
 
+    var canManageMaterialReferences: Bool {
+        isActiveAccount && capabilities?.supportsAskMaterialLifecycle == true && activeThreadID != nil
+            && snapshot?.threadGeneration != nil && snapshot?.isThreadUnavailable != true
+            && !isSending && !isRetryingPending && !isRevokingMaterial && !hasUnsettledSubmission
+            && !isResolvingAnswer && activeRuns.isEmpty && snapshot?.hasPendingRunIntent != true
+    }
+
+    func refreshMaterialHistory(append: Bool = false, allowDuringRevocation: Bool = false) async {
+        guard !isRevokingMaterial || allowDuringRevocation else { return }
+        guard isActiveAccount, capabilities?.supportsAskMaterialLifecycle == true,
+              let threadID = activeThreadID, snapshot?.isThreadUnavailable != true,
+              !isLoadingMaterialHistory else { return }
+        let before = append ? materialHistoryNext : nil
+        guard !append || before != nil else { return }
+        let token = UUID()
+        let expectedAttachment = attachmentToken
+        materialHistoryToken = token
+        isLoadingMaterialHistory = true
+        materialHistoryError = nil
+        if !append {
+            materialHistory = []
+            materialHistoryNext = nil
+        }
+        defer {
+            if materialHistoryToken == token { isLoadingMaterialHistory = false }
+        }
+        do {
+            let page = try await client.listAskMaterialHistory(threadId: threadID, beforeRunID: before)
+            guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+                  materialHistoryToken == token else { return }
+            let seen = Set(materialHistory.map(\.id))
+            materialHistory += page.sources.filter { !seen.contains($0.id) }
+            materialHistoryNext = page.nextBeforeRunID
+        } catch {
+            guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+                  materialHistoryToken == token else { return }
+            materialHistoryError = "暂时无法读取素材历史，请刷新。"
+        }
+    }
+
+    func revokeMaterial(inputRunID: String) async {
+        guard canManageMaterialReferences, let threadID = activeThreadID,
+              let generation = snapshot?.threadGeneration else { return }
+        // Never accept an arbitrary Run ID from a user-visible text field.
+        guard materialScope?.inputRunID == inputRunID || materialHistory.contains(where: { $0.id == inputRunID })
+        else { return }
+        let token = UUID()
+        let expectedAttachment = attachmentToken
+        materialRevocationToken = token
+        isRevokingMaterial = true
+        materialScopeToken = UUID()
+        materialHistoryToken = UUID()
+        isLoadingMaterialScope = false
+        isLoadingMaterialHistory = false
+        materialHistoryError = nil
+        // Lost mutation responses are ambiguous. Disable reuse until a fresh
+        // authoritative scope arrives; retry only the exact source action.
+        materialScope = nil
+        defer {
+            if materialRevocationToken == token { isRevokingMaterial = false }
+        }
+        var failed = false
+        do {
+            _ = try await client.revokeAskMaterial(
+                threadId: threadID, inputRunID: inputRunID, threadGeneration: generation
+            )
+        } catch {
+            failed = true
+        }
+        guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+              materialRevocationToken == token else { return }
+        await refreshMaterialScope(allowDuringRevocation: true)
+        guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+              materialRevocationToken == token else { return }
+        await refreshMaterialHistory(allowDuringRevocation: true)
+        guard isActiveAccount, activeThreadID == threadID, attachmentToken == expectedAttachment,
+              materialRevocationToken == token else { return }
+        if failed { materialHistoryError = "未能确认撤销结果，请核对最新状态后重试。" }
+    }
+
     private func resetMaterialScope() {
         materialScopeToken = UUID()
+        materialHistoryToken = UUID()
+        materialRevocationToken = UUID()
+        materialHistory = []
+        materialHistoryNext = nil
+        isLoadingMaterialHistory = false
+        isRevokingMaterial = false
+        materialHistoryError = nil
         materialScope = nil
         materialScopeError = nil
         isLoadingMaterialScope = false

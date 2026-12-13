@@ -149,6 +149,7 @@ public struct AskTextMaterial: Sendable, Equatable {
 /// or material identifiers other than its exact confirmed source Run.
 public struct AskMaterialScopeSummary: Decodable, Sendable, Equatable {
     public let sourceRunID: String?
+    public let inputRunID: String?
     public let available: Bool
     public let count: Int
     public let imageCount: Int?
@@ -159,6 +160,7 @@ public struct AskMaterialScopeSummary: Decodable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case sourceRunID = "source_run_id"
+        case inputRunID = "input_run_id"
         case available, count
         case imageCount = "image_count"
         case pdfTextCount = "pdf_text_count"
@@ -169,6 +171,12 @@ public struct AskMaterialScopeSummary: Decodable, Sendable, Equatable {
 
     func validate() throws {
         if let sourceRunID { try DurableIdentifier.validate(sourceRunID) }
+        if let inputRunID {
+            try DurableIdentifier.validate(inputRunID)
+            guard sourceRunID != nil else {
+                throw DurableError.protocolViolation("Material input without source")
+            }
+        }
         let images = imageCount ?? 0
         let pdf = pdfTextCount ?? 0
         let partial = pdfPartialCount ?? 0
@@ -181,6 +189,86 @@ public struct AskMaterialScopeSummary: Decodable, Sendable, Equatable {
               available ? (sourceRunID != nil && count > 0) : count == 0 else {
             throw DurableError.protocolViolation("Invalid material scope summary")
         }
+    }
+}
+
+/// Metadata-only history. A row is not a grant to read or reuse original files.
+public struct AskMaterialHistoryEntry: Decodable, Sendable, Equatable, Identifiable {
+    public enum State: String, Decodable, Sendable, Equatable { case retained, historical, revoked, reset }
+    public let inputRunID: String
+    public let createdAt: String
+    public let count: Int
+    public let imageCount: Int
+    public let isCurrent: Bool
+    public let state: State
+
+    public var id: String { inputRunID }
+    public var date: Date? {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = parser.date(from: createdAt) { return date }
+        parser.formatOptions = [.withInternetDateTime]
+        return parser.date(from: createdAt)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case inputRunID = "input_run_id"
+        case createdAt = "created_at"
+        case count, state
+        case imageCount = "image_count"
+        case isCurrent = "is_current"
+    }
+
+    func validate() throws {
+        try DurableIdentifier.validate(inputRunID)
+        guard date != nil, (1...3).contains(count), (0...2).contains(imageCount),
+              imageCount <= count, state != .retained || isCurrent,
+              state != .historical || !isCurrent, state != .revoked || !isCurrent else {
+            throw DurableError.protocolViolation("Invalid material history entry")
+        }
+    }
+}
+
+public struct AskMaterialHistoryPage: Decodable, Sendable, Equatable {
+    public let sources: [AskMaterialHistoryEntry]
+    public let nextBeforeRunID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sources
+        case nextBeforeRunID = "next_before_run_id"
+    }
+
+    func validate() throws {
+        guard sources.count <= 20, Set(sources.map(\.id)).count == sources.count,
+              sources.filter(\.isCurrent).count <= 1 else {
+            throw DurableError.protocolViolation("Invalid material history page")
+        }
+        for source in sources { try source.validate() }
+        if let nextBeforeRunID {
+            try DurableIdentifier.validate(nextBeforeRunID)
+            guard sources.count == 20, sources.last?.id == nextBeforeRunID else {
+                throw DurableError.protocolViolation("Invalid material history cursor")
+            }
+        }
+    }
+}
+
+public struct AskMaterialRevocationReceipt: Decodable, Sendable, Equatable {
+    public let inputRunID: String
+    public let revoked: Bool
+    public let sourceRunID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case inputRunID = "input_run_id"
+        case revoked
+        case sourceRunID = "source_run_id"
+    }
+
+    func validate(expected: String) throws {
+        guard inputRunID == expected, revoked else {
+            throw DurableError.protocolViolation("Material revocation receipt mismatch")
+        }
+        if let sourceRunID { try DurableIdentifier.validate(sourceRunID) }
     }
 }
 
@@ -597,6 +685,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_material_scope/1")
     }
 
+    public var supportsAskMaterialLifecycle: Bool {
+        supportsAskMaterialScope && capabilities.contains("aidrobe.ask_material_lifecycle/1")
+    }
+
     public var supportsAskImageMaterials: Bool {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_image_materials/1")
     }
@@ -732,6 +824,42 @@ public struct DurableAPIClient: Sendable {
         let summary: AskMaterialScopeSummary = try await sendJSON(request, expectedStatus: 200)
         try summary.validate()
         return summary
+    }
+
+    public func listAskMaterialHistory(
+        threadId: String, beforeRunID: String? = nil
+    ) async throws -> AskMaterialHistoryPage {
+        let encoded = try DurableIdentifier.encodePathSegment(threadId)
+        var query: [URLQueryItem] = []
+        if let beforeRunID {
+            try DurableIdentifier.validate(beforeRunID)
+            query.append(URLQueryItem(name: "before_run_id", value: beforeRunID))
+        }
+        let url = try buildURL(path: "/platform/v1/aidrobe/threads/\(encoded)/materials/history", query: query)
+        let request = try makeJSONRequest(
+            method: "GET", rawPathOrURL: url.absoluteString, headers: ["Cache-Control": "no-cache"]
+        )
+        let page: AskMaterialHistoryPage = try await sendJSON(request, expectedStatus: 200)
+        try page.validate()
+        return page
+    }
+
+    public func revokeAskMaterial(
+        threadId: String, inputRunID: String, threadGeneration: String
+    ) async throws -> AskMaterialRevocationReceipt {
+        let encoded = try DurableIdentifier.encodePathSegment(threadId)
+        try DurableIdentifier.validate(inputRunID)
+        guard UUID(uuidString: threadGeneration) != nil else {
+            throw DurableError.invalidRequest("Thread generation required")
+        }
+        let request = try makeRawJSONRequest(
+            method: "POST", path: "/platform/v1/aidrobe/threads/\(encoded)/materials/revoke",
+            jsonBody: .object(["input_run_id": .string(inputRunID)]),
+            headers: ["X-Durable-Thread-Generation": threadGeneration]
+        )
+        let receipt: AskMaterialRevocationReceipt = try await sendJSON(request, expectedStatus: 200)
+        try receipt.validate(expected: inputRunID)
+        return receipt
     }
 
     // 2. GET /platform/v1/tools
