@@ -403,7 +403,8 @@ public actor DurableThreadSession {
         includeConversationPrecondition: Bool = true,
         sendBothHeaderAndBodyPrecondition: Bool = false,
         extraTrailingMessages: [JSONValue] = [],
-        initialConversationPrecondition: DomainPrecondition? = nil
+        initialConversationPrecondition: DomainPrecondition? = nil,
+        textMaterials: [AskTextMaterial] = []
     ) async throws -> AcceptedRunResponse {
         try requireNotInvalidated()
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -413,12 +414,17 @@ public actor DurableThreadSession {
         try await loadIfNeeded()
         ensureSingleSubscription()
 
+        try AskTextMaterial.validate(textMaterials)
         var messages = guardState.projection.messagesProjection
         messages.append(contentsOf: extraTrailingMessages)
+        let content: JSONValue = textMaterials.isEmpty ? .string(trimmed) : .array(
+            [.object(["type": .string("text"), "text": .string(trimmed)])]
+                + textMaterials.map(\.contentPart)
+        )
         messages.append(.object([
             "id": .string(UUID().uuidString),
             "role": .string("user"),
-            "content": .string(trimmed),
+            "content": content,
         ]))
 
         var inputObj: [String: JSONValue] = [

@@ -558,7 +558,9 @@ struct AskExecutionDetails: Equatable {
         }
         let categories = ["top": "上衣", "bottom": "下装", "outerwear": "外套", "dress": "连衣裙", "shoes": "鞋子"]
         let categoryOrder = ["top", "bottom", "outerwear", "dress", "shoes"]
-        let stages: [(String, String?)] = [("context_prepared", nil), ("wardrobe_search", nil)]
+        let stages: [(String, String?)] = [
+            ("materials_prepared", nil), ("context_prepared", nil), ("wardrobe_search", nil)
+        ]
             + categoryOrder.map { ("wardrobe_search", Optional($0)) }
             + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked"].map { ($0, nil) }
         return stages.compactMap { stage, category in
@@ -571,6 +573,9 @@ struct AskExecutionDetails: Equatable {
                   content["category"]?.stringValue == category else { return nil }
             let id = "fact|\(key)"
             switch stage {
+            case "materials_prepared":
+                guard let count = content["count"]?.intValue, (1...3).contains(count) else { return nil }
+                return Row(id: id, title: "读取参考素材", status: "已准备 \(count) 份文本素材，供本次回答参考")
             case "context_prepared":
                 guard let count = content["count"]?.intValue, (0...80).contains(count),
                       let preferenceCount = content["preference_count"]?.intValue, (0...16).contains(preferenceCount),

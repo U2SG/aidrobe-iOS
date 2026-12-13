@@ -380,10 +380,28 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertEqual(historical.rows.first { $0.id == "targets" }?.status, "鞋子")
     }
 
+    func testTextMaterialUsesAGUIDataPartAndRejectsInvalidInput() throws {
+        let bytes = Data("dress code: formal".utf8)
+        let material = try AskTextMaterial(bytes: bytes, mimeType: "text/plain")
+        XCTAssertEqual(material.contentPart, .object([
+            "type": .string("document"),
+            "source": .object([
+                "type": .string("data"),
+                "mimeType": .string("text/plain"),
+                "value": .string(bytes.base64EncodedString())
+            ])
+        ]))
+        XCTAssertNoThrow(try AskTextMaterial.validate([material]))
+        XCTAssertThrowsError(try AskTextMaterial.validate([material, material, material, material]))
+        XCTAssertThrowsError(try AskTextMaterial(bytes: bytes, mimeType: "application/pdf"))
+        XCTAssertThrowsError(try AskTextMaterial(bytes: Data([0xff]), mimeType: "text/plain"))
+    }
+
     func testExecutionDetailsUseRecordedDecisionEvidenceWithoutInventingSuccess() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{
           "ask/activity/design_scope_planned":{"activityType":"aidrobe.ask_plan","content":{"stage":"scope_planned","mode":"local_adjustment","target_slots":["shoes"],"preserved_slots":["top"],"locked_slots":[]}},
+          "ask/activity/materials_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"materials_prepared","count":2}},
           "ask/activity/context_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"context_prepared","count":29,"preference_count":3,"has_history":true}},
           "ask/activity/wardrobe_search":{"activityType":"aidrobe.ask_evidence","content":{"stage":"wardrobe_search","count":4,"filters":["category","fit","preference"],"private":"secret"}},
           "ask/activity/wardrobe_search/top":{"activityType":"aidrobe.ask_evidence","content":{"stage":"wardrobe_search","category":"top","count":3,"filters":["category","fit"]}},
@@ -399,6 +417,8 @@ final class DurableAskIntegrationTests: XCTestCase {
         ))
         XCTAssertEqual(details.rows.first { $0.id == "scope" }?.title, "搭配计划")
         XCTAssertEqual(details.rows.first { $0.id == "preserved" }?.title, "计划保留单品")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|materials_prepared" }?.status,
+                       "已准备 2 份文本素材，供本次回答参考")
         XCTAssertEqual(details.rows.first { $0.id == "fact|context_prepared" }?.status,
                        "本次上下文：29 件衣物资料、3 条偏好线索、此前对话")
         XCTAssertEqual(details.rows.first { $0.id == "fact|wardrobe_search" }?.status,

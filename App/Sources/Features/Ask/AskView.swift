@@ -1,6 +1,7 @@
 import AidrobeKit
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Ask the wardrobe a question. Each question leads into the answer and the
 /// garments it names. `tools` is a slot under the suggestions for neighbouring
@@ -32,6 +33,9 @@ struct AskView<Tools: View>: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     /// Photos attached to the next message; sending imports them.
     @State private var attachments: [AskAttachment] = []
+    @State private var documentMaterials: [AskComposerDocument] = []
+    @State private var showsDocumentPicker = false
+    @State private var materialError: String?
     @FocusState private var isTyping: Bool
     private let tools: Tools
 
@@ -53,6 +57,16 @@ struct AskView<Tools: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.background)
         .toolbar(.hidden, for: .navigationBar)
+        .fileImporter(
+            isPresented: $showsDocumentPicker,
+            allowedContentTypes: [.plainText, .commaSeparatedText, UTType(filenameExtension: "md") ?? .plainText],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case let .success(urls): attachDocuments(urls)
+            case .failure: materialError = "无法读取文件，请重新选择。"
+            }
+        }
         .navigationDestination(for: String.self) { ItemDetailView(itemID: $0) }
         .navigationDestination(for: Wire.StylingResponse.self) { styling in
             if let model { HistoricalStylingCard(model: model, styling: styling) }
@@ -189,6 +203,9 @@ struct AskView<Tools: View>: View {
         dismissedInterruptRunID = nil
         draft = ""
         attachments = []
+        documentMaterials = []
+        materialError = nil
+        showsDocumentPicker = false
         passedTurns = []
         pickedTurn = nil
         followsSubmittedTurn = false
@@ -660,6 +677,9 @@ struct AskView<Tools: View>: View {
     private func clearComposer() {
         draft = ""
         attachments = []
+        documentMaterials = []
+        materialError = nil
+        showsDocumentPicker = false
         pickerItems = []
         isTyping = false
         followsSubmittedTurn = false
@@ -797,6 +817,31 @@ struct AskView<Tools: View>: View {
                     .foregroundStyle(Color.secondaryLabel)
             }
             if !attachments.isEmpty { attachmentStrip }
+            if !documentMaterials.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: Spacing.tight) {
+                        ForEach(documentMaterials) { document in
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.text")
+                                Text(document.name).lineLimit(1)
+                                Button {
+                                    documentMaterials.removeAll { $0.id == document.id }
+                                } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("移除参考文档")
+                            }
+                            .font(.caption)
+                            .padding(Spacing.tight)
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                Text("文档仅供本次回答参考，不会自动记为偏好。")
+                    .font(.caption).foregroundStyle(Color.secondaryLabel)
+            }
+            if let materialError {
+                Text(materialError).font(.footnote).foregroundStyle(Color.danger)
+            }
             GlassEffectContainer(spacing: Spacing.tight) {
                 HStack(alignment: .bottom, spacing: Spacing.tight) {
                     PhotosPicker(
@@ -809,11 +854,25 @@ struct AskView<Tools: View>: View {
                     .buttonStyle(.glass)
                     .buttonBorderShape(.circle)
                     .controlSize(.large)
-                    .disabled(attachments.count >= Self.maxAttachments || model.isRestoring)
+                    .disabled(attachments.count >= Self.maxAttachments || model.isRestoring || !documentMaterials.isEmpty)
                     .accessibilityLabel("从照片添加衣物")
                     .accessibilityIdentifier("ask.attachPhotos")
+                    if durable?.capabilities?.supportsAskTextMaterials == true,
+                       model.baseOutfit == nil, !model.usesInspiration, model.designBrief == nil {
+                        Button { showsDocumentPicker = true } label: {
+                            Image(systemName: "doc.badge.plus").frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .controlSize(.large)
+                        .disabled(!attachments.isEmpty || documentMaterials.count >= AskTextMaterial.maxCount
+                                  || model.isRestoring || durable?.canSubmitQuestion != true)
+                        .accessibilityLabel("添加参考文档")
+                        .accessibilityIdentifier("ask.attachDocuments")
+                    }
                     TextField(
-                        attachments.isEmpty ? "说说想法，或调整这一套" : "补充说明，比如只要外套、多少钱买的",
+                        !documentMaterials.isEmpty ? "你想让我参考这些文档做什么？" :
+                            (attachments.isEmpty ? "说说想法，或调整这一套" : "补充说明，比如只要外套、多少钱买的"),
                         text: $draft, axis: .vertical
                     )
                         .accessibilityIdentifier("ask.message")
@@ -889,15 +948,56 @@ struct AskView<Tools: View>: View {
     }
 
     private func attach(_ items: [PhotosPickerItem]) async {
+        let generation = app.accountDataGeneration
         for item in items {
-            guard attachments.count < Self.maxAttachments else { break }
+            guard attachments.count < Self.maxAttachments, documentMaterials.isEmpty,
+                  loadedAccountGeneration == generation, app.accountDataGeneration == generation else { break }
             if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                guard documentMaterials.isEmpty, loadedAccountGeneration == generation,
+                      app.accountDataGeneration == generation else { return }
                 attachments.append(AskAttachment(image: image))
             }
         }
     }
 
+    private func attachDocuments(_ urls: [URL]) {
+        guard attachments.isEmpty, loadedAccountGeneration == app.accountDataGeneration,
+              model?.isRestoring == false, durable?.capabilities?.supportsAskTextMaterials == true else { return }
+        var next = documentMaterials
+        do {
+            for url in urls {
+                guard next.count < AskTextMaterial.maxCount else {
+                    throw DurableError.invalidRequest("Too many documents")
+                }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let bytes = try handle.read(upToCount: AskTextMaterial.maxBytes + 1) ?? Data()
+                let mime: String = switch url.pathExtension.lowercased() {
+                case "md", "markdown": "text/markdown"
+                case "csv": "text/csv"
+                case "txt": "text/plain"
+                default: ""
+                }
+                let material = try AskTextMaterial(bytes: bytes, mimeType: mime)
+                next.append(AskComposerDocument(name: url.lastPathComponent, material: material))
+            }
+            try AskTextMaterial.validate(next.map(\.material))
+            documentMaterials = next
+            materialError = nil
+        } catch {
+            materialError = "请选择 UTF-8 TXT、Markdown 或 CSV；最多 3 份、合计 16 KB / 6000 字符。"
+        }
+    }
+
     private func canSend(_ model: AskModel) -> Bool {
+        if !documentMaterials.isEmpty {
+            return durable?.capabilities?.supportsAskTextMaterials == true
+                && durable?.canSubmitQuestion == true && model.designBrief == nil
+                && model.baseOutfit == nil && !model.usesInspiration && model.canAsk
+                && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         if !attachments.isEmpty { return !model.isRestoring }
         if durable?.hasUnsettledSubmission == true { return false }
         if durable?.isDurableAskActive == true, durable?.canSubmitQuestion == false { return false }
@@ -905,6 +1005,10 @@ struct AskView<Tools: View>: View {
     }
 
     private func send(_ question: String, _ model: AskModel) {
+        guard attachments.isEmpty || documentMaterials.isEmpty else {
+            materialError = "请分别发送衣物照片与参考文档。"
+            return
+        }
         if !attachments.isEmpty {
             guard model.importPhotos(attachments.map(\.image), note: question) else { return }
             attachments = []
@@ -913,11 +1017,21 @@ struct AskView<Tools: View>: View {
             return
         }
         guard durable?.hasUnsettledSubmission != true else { return }
+        if !documentMaterials.isEmpty {
+            guard let durable, durable.capabilities?.supportsAskTextMaterials == true,
+                  model.designBrief == nil, model.baseOutfit == nil, !model.usesInspiration else {
+                materialError = "请在普通对话中使用参考文档。"
+                return
+            }
+        }
         if let durable, durable.isDurableAskActive,
            model.baseOutfit == nil, !model.usesInspiration {
             let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.count <= 2000, durable.canSubmitQuestion, model.canAsk else { return }
-            if draft == question { draft = "" }
+            let submissionGeneration = app.accountDataGeneration
+            let submittedDocuments = documentMaterials
+            let submittedMaterials = submittedDocuments.map(\.material)
+            if submittedDocuments.isEmpty && draft == question { draft = "" }
             isTyping = false
             followsSubmittedTurn = true
             let initialConversationPrecondition: DomainPrecondition?
@@ -930,9 +1044,17 @@ struct AskView<Tools: View>: View {
                 initialConversationPrecondition = nil
             }
             Task {
-                await durable.sendQuestion(
-                    trimmed, initialConversationPrecondition: initialConversationPrecondition
+                let accepted = await durable.sendQuestion(
+                    trimmed, initialConversationPrecondition: initialConversationPrecondition,
+                    textMaterials: submittedMaterials
                 )
+                if accepted && !submittedDocuments.isEmpty,
+                   app.accountDataGeneration == submissionGeneration, self.durable === durable {
+                    let ids = Set(submittedDocuments.map(\.id))
+                    documentMaterials.removeAll { ids.contains($0.id) }
+                    if draft == question { draft = "" }
+                    materialError = nil
+                }
             }
             return
         }
@@ -1201,6 +1323,12 @@ private struct AskLoadKey: Equatable {
 
 private struct AskPackingRoute: Hashable {
     let listID: String
+}
+
+private struct AskComposerDocument: Identifiable {
+    let id = UUID()
+    let name: String
+    let material: AskTextMaterial
 }
 
 private struct AskAttachment: Identifiable {

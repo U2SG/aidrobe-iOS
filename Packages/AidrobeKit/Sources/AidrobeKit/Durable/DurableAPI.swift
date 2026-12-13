@@ -46,6 +46,47 @@ public struct ThreadInfo: Decodable, Sendable, Equatable {
     }
 }
 
+/// Bounded UTF-8 current-turn reference data over AG-UI document parts.
+public struct AskTextMaterial: Sendable, Equatable {
+    public static let maxCount = 3
+    public static let maxBytes = 16 * 1024
+    public static let maxCharacters = 6000
+    public let bytes: Data
+    public let mimeType: String
+
+    public init(bytes: Data, mimeType: String) throws {
+        guard ["text/plain", "text/markdown", "text/csv"].contains(mimeType),
+              bytes.count <= Self.maxBytes, let decoded = String(data: bytes, encoding: .utf8),
+              !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              decoded.unicodeScalars.count <= Self.maxCharacters,
+              decoded.unicodeScalars.allSatisfy({ $0.value >= 32 || [9, 10, 13].contains($0.value) }) else {
+            throw DurableError.invalidRequest("Unsupported or oversized UTF-8 material")
+        }
+        self.bytes = bytes
+        self.mimeType = mimeType
+    }
+
+    public static func validate(_ materials: [Self]) throws {
+        guard materials.count <= maxCount,
+              materials.reduce(0, { $0 + $1.bytes.count }) <= maxBytes,
+              materials.reduce(0, {
+                  $0 + (String(data: $1.bytes, encoding: .utf8)?.unicodeScalars.count ?? maxCharacters + 1)
+              }) <= maxCharacters else {
+            throw DurableError.invalidRequest("Too many or oversized text materials")
+        }
+    }
+
+    public var contentPart: JSONValue {
+        .object([
+            "type": .string("document"),
+            "source": .object([
+                "type": .string("data"), "mimeType": .string(mimeType),
+                "value": .string(bytes.base64EncodedString())
+            ])
+        ])
+    }
+}
+
 /// Aidrobe product extension, gated independently of the frozen AG-UI profile.
 public struct AskHistoryBinding: Decodable, Sendable, Equatable {
     public let threadId: String
@@ -415,6 +456,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
 
     public var supportsAskHistoryBinding: Bool {
         capabilities.contains("aidrobe.ask_history_binding/1")
+    }
+
+    public var supportsAskTextMaterials: Bool {
+        capabilities.contains("aidrobe.ask_text_materials/1")
     }
 
     public var supportsObserveImport: Bool {

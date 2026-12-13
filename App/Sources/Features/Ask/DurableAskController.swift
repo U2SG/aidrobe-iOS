@@ -645,9 +645,20 @@ final class DurableAskController {
     @discardableResult
     func sendQuestion(
         _ question: String,
-        initialConversationPrecondition: DomainPrecondition? = nil
+        initialConversationPrecondition: DomainPrecondition? = nil,
+        textMaterials: [AskTextMaterial] = []
     ) async -> Bool {
         guard canSubmitQuestion else { return false }
+        guard textMaterials.isEmpty || capabilities?.supportsAskTextMaterials == true else {
+            actionError = "当前服务暂不支持文档参考。"
+            return false
+        }
+        do {
+            try AskTextMaterial.validate(textMaterials)
+        } catch {
+            actionError = "文本素材超出限制。"
+            return false
+        }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 2000 else { return false }
 
@@ -680,7 +691,8 @@ final class DurableAskController {
             try await persistSubmittedTurn()
             _ = try await currentSession.sendAsk(
                 question: trimmed, runId: runID,
-                initialConversationPrecondition: initialConversationPrecondition
+                initialConversationPrecondition: initialConversationPrecondition,
+                textMaterials: textMaterials
             )
             return isActiveAccount && submittedTurn?.runID == runID
         } catch DurableError.notFound {
@@ -711,7 +723,8 @@ final class DurableAskController {
                 try await persistSubmittedTurn()
                 _ = try await freshSession.sendAsk(
                     question: trimmed, runId: runID,
-                    initialConversationPrecondition: initialConversationPrecondition
+                    initialConversationPrecondition: initialConversationPrecondition,
+                    textMaterials: textMaterials
                 )
                 return isActiveAccount && submittedTurn?.runID == runID
             } catch {
