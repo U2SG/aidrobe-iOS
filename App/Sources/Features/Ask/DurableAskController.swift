@@ -646,7 +646,8 @@ final class DurableAskController {
     func sendQuestion(
         _ question: String,
         initialConversationPrecondition: DomainPrecondition? = nil,
-        textMaterials: [AskTextMaterial] = []
+        textMaterials: [AskTextMaterial] = [],
+        referenceImage: AskImageMaterial? = nil
     ) async -> Bool {
         guard canSubmitQuestion else { return false }
         guard textMaterials.isEmpty || capabilities?.supportsAskTextMaterials == true else {
@@ -658,8 +659,15 @@ final class DurableAskController {
             actionError = "当前服务暂不支持 PDF 文本参考。"
             return false
         }
+        guard referenceImage == nil || capabilities?.supportsAskImageMaterials == true else {
+            actionError = "当前服务暂不支持参考图片分析。"
+            return false
+        }
         do {
             try AskTextMaterial.validate(textMaterials)
+            guard textMaterials.count + (referenceImage == nil ? 0 : 1) <= AskTextMaterial.maxCount else {
+                throw DurableError.invalidRequest("Too many reference materials")
+            }
         } catch {
             actionError = "文本素材超出限制。"
             return false
@@ -697,7 +705,7 @@ final class DurableAskController {
             _ = try await currentSession.sendAsk(
                 question: trimmed, runId: runID,
                 initialConversationPrecondition: initialConversationPrecondition,
-                textMaterials: textMaterials
+                textMaterials: textMaterials, referenceImage: referenceImage
             )
             return isActiveAccount && submittedTurn?.runID == runID
         } catch DurableError.notFound {
@@ -729,7 +737,7 @@ final class DurableAskController {
                 _ = try await freshSession.sendAsk(
                     question: trimmed, runId: runID,
                     initialConversationPrecondition: initialConversationPrecondition,
-                    textMaterials: textMaterials
+                    textMaterials: textMaterials, referenceImage: referenceImage
                 )
                 return isActiveAccount && submittedTurn?.runID == runID
             } catch {

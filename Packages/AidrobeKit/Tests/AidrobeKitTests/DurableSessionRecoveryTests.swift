@@ -188,7 +188,19 @@ private func waitUntil(
         let scope = DurableThreadScope(serverURLString: "https://api.aidrobe.test",
                                        accountId: "material-owner", threadId: "t-material")
         let storage = InMemoryDurableThreadStore()
-        try await storage.save(PersistedThreadRecord(scope: scope, threadGeneration: gen, appliedSeq: 0))
+        let oldPart: JSONValue = .object([
+            "id": .string("old-user"), "role": .string("user"), "content": .array([
+                .object(["type": .string("text"), "text": .string("Old question")]),
+                .object(["type": .string("image"), "source": .object([
+                    "type": .string("data"), "mimeType": .string("image/jpeg"), "value": .string("OLD_PRIVATE_BYTES")
+                ])])
+            ])
+        ])
+        try await storage.save(PersistedThreadRecord(
+            scope: scope, threadGeneration: gen, appliedSeq: 0,
+            projection: ThreadProjectionState(messagesProjection: [oldPart])
+        ))
+        let reference = try AskImageMaterial.prepare(from: referencePhotoFixture())
         let material = try AskTextMaterial(
             bytes: Data("[PDF page 2]\nDress code: formal.".utf8), mimeType: "text/plain",
             pdfTextSource: AskPDFTextSource(totalPages: 3, textPages: [2])
@@ -215,7 +227,8 @@ private func waitUntil(
                                           configuration: .init(acceptPreference: .sseOnly, maxReconnectAttempts: 1))
         do {
             _ = try await session.sendAsk(question: "Use this invitation.", runId: "material-run",
-                                          idempotencyKey: "stable-material", textMaterials: [material])
+                                          idempotencyKey: "stable-material", textMaterials: [material],
+                                          referenceImage: reference)
             Issue.record("Expected transport timeout")
         } catch DurableError.network {
             // The exact body is saved before admission, including document bytes.
@@ -224,7 +237,9 @@ private func waitUntil(
         let intent = try #require(saved.pendingRunIntent)
         let content = try #require(intent.requestBody["input"]?["messages"]?.arrayValue?.last?["content"]?.arrayValue)
         #expect(content == [.object(["type": .string("text"), "text": .string("Use this invitation.")]),
-                            material.contentPart])
+                            material.contentPart, reference.contentPart])
+        #expect(intent.requestBody["input"]?["messages"]?.arrayValue?.first?["content"] == .string("Old question"))
+        #expect(!String(decoding: try intent.requestBody.encodedData(), as: UTF8.self).contains("OLD_PRIVATE_BYTES"))
         #expect(intent.runId == "material-run")
         #expect(intent.idempotencyKey == "stable-material")
         await session.close()

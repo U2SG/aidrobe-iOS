@@ -501,6 +501,10 @@ public struct CapabilitiesResponse: Decodable, Sendable, Equatable {
         supportsAskTextMaterials && capabilities.contains("aidrobe.ask_pdf_text/1")
     }
 
+    public var supportsAskImageMaterials: Bool {
+        supportsAskTextMaterials && capabilities.contains("aidrobe.ask_image_materials/1")
+    }
+
     public var supportsObserveImport: Bool {
         capabilities.contains("observe.import")
     }

@@ -404,7 +404,8 @@ public actor DurableThreadSession {
         sendBothHeaderAndBodyPrecondition: Bool = false,
         extraTrailingMessages: [JSONValue] = [],
         initialConversationPrecondition: DomainPrecondition? = nil,
-        textMaterials: [AskTextMaterial] = []
+        textMaterials: [AskTextMaterial] = [],
+        referenceImage: AskImageMaterial? = nil
     ) async throws -> AcceptedRunResponse {
         try requireNotInvalidated()
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,11 +416,23 @@ public actor DurableThreadSession {
         ensureSingleSubscription()
 
         try AskTextMaterial.validate(textMaterials)
-        var messages = guardState.projection.messagesProjection
+        guard textMaterials.count + (referenceImage == nil ? 0 : 1) <= AskTextMaterial.maxCount else {
+            throw DurableError.invalidRequest("Too many reference materials")
+        }
+        // The server owns history. Never resend old private image/document
+        // bytes merely because a previous user message appears in projection.
+        var messages = guardState.projection.messagesProjection.map { message in
+            guard var fields = message.objectValue, fields["role"]?.stringValue == "user",
+                  let parts = fields["content"]?.arrayValue else { return message }
+            fields["content"] = .string(parts.compactMap { part in
+                part["type"]?.stringValue == "text" ? part["text"]?.stringValue : nil
+            }.joined())
+            return .object(fields)
+        }
         messages.append(contentsOf: extraTrailingMessages)
-        let content: JSONValue = textMaterials.isEmpty ? .string(trimmed) : .array(
-            [.object(["type": .string("text"), "text": .string(trimmed)])]
-                + textMaterials.map(\.contentPart)
+        let materialParts = textMaterials.map(\.contentPart) + (referenceImage.map { [$0.contentPart] } ?? [])
+        let content: JSONValue = materialParts.isEmpty ? .string(trimmed) : .array(
+            [.object(["type": .string("text"), "text": .string(trimmed)])] + materialParts
         )
         messages.append(.object([
             "id": .string(UUID().uuidString),
@@ -463,8 +476,12 @@ public actor DurableThreadSession {
         }
 
         let requestPayload = try DurableRunRequest(input: .object(inputObj), execution: execution)
+        let body = try requestPayload.toJSON()
+        guard try body.encodedData().count <= 256 * 1024 else {
+            throw DurableError.invalidRequest("Run input exceeds 256 KiB")
+        }
         return try await submitRun(
-            body: try requestPayload.toJSON(),
+            body: body,
             runId: runId,
             idempotencyKey: idempotencyKey,
             ifMatch: ifMatchHeader

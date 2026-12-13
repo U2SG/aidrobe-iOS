@@ -182,7 +182,12 @@ struct AskAssistantFeedback: Equatable {
             if currentCommit == .confirmed {
                 phase = .partial; title = "建议已保存，部分内容没有完整生成。"
             } else {
-                phase = .failed; title = "这次没有完成，可以稍后再问。"
+                phase = .failed
+                switch latest?.errorCode {
+                case "material_vision_unusable": title = "没有识别到清晰的服饰细节，请换一张参考图。"
+                case "material_vision_unavailable": title = "图片暂时无法分析，未根据图片生成建议。"
+                default: title = "这次没有完成，可以稍后再问。"
+                }
             }
         } else if latest?.status == "cancelled" {
             phase = .stopped; title = "已停止"
@@ -559,7 +564,7 @@ struct AskExecutionDetails: Equatable {
         let categories = ["top": "上衣", "bottom": "下装", "outerwear": "外套", "dress": "连衣裙", "shoes": "鞋子"]
         let categoryOrder = ["top", "bottom", "outerwear", "dress", "shoes"]
         let stages: [(String, String?)] = [
-            ("materials_prepared", nil), ("context_prepared", nil), ("wardrobe_search", nil)
+            ("image_observed", nil), ("materials_prepared", nil), ("context_prepared", nil), ("wardrobe_search", nil)
         ]
             + categoryOrder.map { ("wardrobe_search", Optional($0)) }
             + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked"].map { ($0, nil) }
@@ -573,17 +578,49 @@ struct AskExecutionDetails: Equatable {
                   content["category"]?.stringValue == category else { return nil }
             let id = "fact|\(key)"
             switch stage {
+            case "image_observed":
+                guard let usable = content["usable"]?.boolValue,
+                      let count = content["garment_count"]?.intValue, (0...8).contains(count),
+                      let slots = labels(content["categories"], categories.merging(
+                          ["accessory": "配饰", "other": "其他服饰", "unknown": "类别未确定"], uniquingKeysWith: { a, _ in a }
+                      )),
+                      let colors = labels(content["palette"], [
+                          "black": "黑", "white": "白", "gray": "灰", "navy": "藏蓝", "blue": "蓝", "beige": "米色",
+                          "brown": "棕", "green": "绿", "red": "红", "pink": "粉", "purple": "紫",
+                          "yellow": "黄", "orange": "橙", "multicolor": "多色", "unknown": "色彩未确定"
+                      ]),
+                      let styles = labels(content["styles"], [
+                          "minimal": "简约", "classic": "经典", "formal": "正式", "professional": "通勤",
+                          "casual": "休闲", "sporty": "运动", "street": "街头", "elegant": "优雅",
+                          "vintage": "复古", "soft": "柔和", "tailored": "利落", "layered": "叠穿"
+                      ]), colors.count <= 5, styles.count <= 5 else { return nil }
+                if !usable {
+                    guard count == 0, slots.isEmpty, colors.isEmpty, styles.isEmpty else { return nil }
+                    return Row(id: id, title: "观察参考图片", status: "未识别到可靠的服饰细节")
+                }
+                guard count > 0, !slots.isEmpty, slots.count <= count else { return nil }
+                var facts = ["模型识别 \(count) 件服饰：\(slots.joined(separator: "、"))"]
+                if !colors.isEmpty { facts.append("配色 " + colors.joined(separator: "、")) }
+                if !styles.isEmpty { facts.append("风格 " + styles.joined(separator: "、")) }
+                facts.append("不代表衣橱中已有这些单品")
+                return Row(id: id, title: "观察参考图片", status: facts.joined(separator: "；"))
             case "materials_prepared":
                 guard let count = content["count"]?.intValue, (1...3).contains(count) else { return nil }
+                let images = content["image_count"]?.intValue ?? 0
+                guard (0...1).contains(images), images <= count else { return nil }
+                let textCount = count - images
+                var detail = images == 0 ? "已准备 \(count) 份文本素材" :
+                    "已准备 \(images) 张参考图、\(textCount) 份文本素材"
                 if content["pdf_text_count"] != nil || content["pdf_partial_count"] != nil {
-                    guard let pdf = content["pdf_text_count"]?.intValue, (1...count).contains(pdf),
+                    guard let pdf = content["pdf_text_count"]?.intValue, pdf > 0, pdf <= textCount,
                           let partial = content["pdf_partial_count"]?.intValue, (0...pdf).contains(partial)
                     else { return nil }
-                    var detail = "已准备 \(count) 份文本素材，含 \(pdf) 份 PDF 文字层"
+                    detail += "，含 \(pdf) 份 PDF 文字层"
                     if partial > 0 { detail += "，其中 \(partial) 份未覆盖全部页面文字" }
-                    return Row(id: id, title: "读取参考素材", status: detail)
+                } else if images == 0 {
+                    detail += "，供本次回答参考"
                 }
-                return Row(id: id, title: "读取参考素材", status: "已准备 \(count) 份文本素材，供本次回答参考")
+                return Row(id: id, title: "读取参考素材", status: detail)
             case "context_prepared":
                 guard let count = content["count"]?.intValue, (0...80).contains(count),
                       let preferenceCount = content["preference_count"]?.intValue, (0...16).contains(preferenceCount),

@@ -397,6 +397,22 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertThrowsError(try AskTextMaterial(bytes: Data([0xff]), mimeType: "text/plain"))
     }
 
+    func testReferenceImageShowsActualObservationInsteadOfImportClaim() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/image_observed":{"activityType":"aidrobe.ask_evidence","content":{"stage":"image_observed","usable":true,"garment_count":2,"categories":["outerwear","bottom"],"palette":["navy","beige"],"styles":["classic"]}},
+          "ask/activity/materials_prepared":{"activityType":"aidrobe.ask_evidence","content":{"stage":"materials_prepared","count":2,"image_count":1}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#)
+        let details = try XCTUnwrap(AskExecutionDetails(
+            runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+        ))
+        XCTAssertEqual(details.rows.first { $0.id == "fact|image_observed" }?.status,
+                       "模型识别 2 件服饰：外套、下装；配色 藏蓝、米色；风格 经典；不代表衣橱中已有这些单品")
+        XCTAssertEqual(details.rows.first { $0.id == "fact|materials_prepared" }?.status,
+                       "已准备 1 张参考图、1 份文本素材")
+    }
+
     func testPDFMaterialEvidenceDisclosesIncompleteTextCoverage() throws {
         let runtime = try JSONValue.parse(#"""
         {"runs":{"ask":{"status":"running","activities":{
