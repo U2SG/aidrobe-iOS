@@ -260,6 +260,21 @@ final class DurableAskIntegrationTests: XCTestCase {
 
     /// Test the presentation with actual runtime-projection shapes, not
     /// fabricated user-facing "Run complete" labels.
+    func testDesignerSetupRejectionPreservesPriorOutfitAndExplainsNextAction() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"failed","activities":{},"tools":{},"subagents":{},"steps":{},"interrupts":{},
+          "error":{"code":"design_setup_rejected","message":"private internal detail"}}}}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime, runEndSeqs: ["ask": 8])
+        let feedback = AskAssistantFeedback(
+            runs: Array(projection.runs.values), requestedRunID: "ask",
+            commitStatus: .confirmed, commitBelongsToPreviousTurn: true
+        )
+        XCTAssertEqual(feedback.phase, .failed)
+        XCTAssertEqual(feedback.title, "这次未能确认设计范围，原搭配已保留。请说明要调整和保留的衣物。")
+        XCTAssertFalse(feedback.title.contains("private"))
+    }
+
     func testAssistantFeedbackHidesReceiptAndChildRunsAndKeepsCurrentFailureSemantics() throws {
         let pendingReceipt = try JSONValue.parse(#"""
         {"runs":{
