@@ -554,9 +554,34 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertEqual(details.rows.first { $0.id == "fact|weather_read" }?.status, "已取得目标日期的天气预报")
         XCTAssertEqual(details.rows.first { $0.id == "fact|candidate_rejected" }?.status, "天气条件需要增加外套")
         XCTAssertEqual(details.rows.first { $0.id == "fact|candidate_validated" }?.status,
-                       "4 件单品，当前可穿、搭配完整、天气条件")
+                       "4 件单品，当前可穿、搭配完整、已参考天气")
         XCTAssertFalse(details.rows.contains { $0.id == "fact|reply_checked" })
         XCTAssertFalse(details.rows.map(\.status).joined().contains("secret"))
+    }
+
+    func testWeatherEvidenceDoesNotImplyThermalPerformance() throws {
+        let json = #"""
+        {"runs":{"ask":{"status":"running","activities":{
+          "ask/activity/outfit_limits":{"activityType":"aidrobe.ask_evidence","content":{"stage":"outfit_limits","weather_checked":true}}
+        },"subagents":{"decision":{"type":"SUBAGENT_STARTED","name":"aidrobe.ask"}}}}}
+        """#
+        func details(_ payload: String) throws -> AskExecutionDetails {
+            let runtime = try JSONValue.parse(payload)
+            return try XCTUnwrap(AskExecutionDetails(
+                runs: Array(ThreadProjectionState(runtimeProjection: runtime).runs.values), requestedRunID: "ask"
+            ))
+        }
+        let actual = try details(json)
+        let row = try XCTUnwrap(actual.rows.first { $0.id == "fact|outfit_limits" })
+        XCTAssertEqual(row.title, "搭配依据与限制")
+        XCTAssertEqual(row.status, "已参考天气；未验证实际保暖、防风防水性能或个人体感")
+        let unchecked = try details(json.replacingOccurrences(of: #""weather_checked":true"#,
+                                                            with: #""weather_checked":false"#))
+        XCTAssertEqual(unchecked.rows.first { $0.id == "fact|outfit_limits" }?.status,
+                       "未核实实际天气；未验证实际保暖、防风防水性能或个人体感")
+        let malformed = try details(json.replacingOccurrences(of: #""weather_checked":true"#,
+                                                            with: #""weather_checked":true,"insulation":"verified""#))
+        XCTAssertNil(malformed.rows.first { $0.id == "fact|outfit_limits" })
     }
 
     func testExecutionDetailsUseCommittedComparisonOrientationInsteadOfTentativePair() throws {

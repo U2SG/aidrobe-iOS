@@ -550,7 +550,7 @@ struct AskExecutionDetails: Equatable {
         ]
         let checks = [
             "wearable": "当前可穿", "completeness": "搭配完整", "season": "季节合适",
-            "scope": "符合调整要求", "occasion": "场合合适", "weather": "天气条件"
+            "scope": "符合调整要求", "occasion": "场合检查", "weather": "已参考天气"
         ]
         let reasons = [
             "scope": "不符合本次调整要求", "unavailable_item": "有单品当前不可穿",
@@ -572,7 +572,7 @@ struct AskExecutionDetails: Equatable {
             ("materials_prepared", nil), ("context_prepared", nil), ("candidate_shortlist", nil), ("wardrobe_search", nil)
         ]
             + categoryOrder.map { ("wardrobe_search", Optional($0)) }
-            + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked"].map { ($0, nil) }
+            + ["weather_read", "candidate_rejected", "candidate_validated", "reply_checked", "outfit_limits"].map { ($0, nil) }
         return stages.compactMap { stage, category in
             let key = stage + (category.map { "/" + $0 } ?? "")
             let matching = run.activities.filter {
@@ -724,6 +724,15 @@ struct AskExecutionDetails: Equatable {
                 default: return nil
                 }
                 return Row(id: id, title: "了解天气", status: detail)
+            case "outfit_limits":
+                guard let weatherChecked = content["weather_checked"]?.boolValue,
+                      content.objectValue.map({ Set($0.keys) == ["stage", "weather_checked"] }) == true
+                else { return nil }
+                return Row(
+                    id: id, title: "搭配依据与限制",
+                    status: (weatherChecked ? "已参考天气；" : "未核实实际天气；")
+                        + "未验证实际保暖、防风防水性能或个人体感"
+                )
             case "candidate_rejected":
                 guard let reason = content["reason"]?.stringValue, let detail = reasons[reason] else { return nil }
                 return Row(id: id, title: "排除一个候选方案", status: detail)
