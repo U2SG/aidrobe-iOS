@@ -17,10 +17,13 @@ private actor TodayTransport: HTTPTransport {
     private(set) var firstPageRequests = 0
     private let day: String
     private let holdRecommendation: Bool
+    private let imageFailureCode: String?
+    private(set) var imageRequests = 0
 
-    init(day: String, holdRecommendation: Bool = false) {
+    init(day: String, holdRecommendation: Bool = false, imageFailureCode: String? = nil) {
         self.day = day
         self.holdRecommendation = holdRecommendation
+        self.imageFailureCode = imageFailureCode
     }
 
     func releasePages() {
@@ -62,6 +65,13 @@ private actor TodayTransport: HTTPTransport {
             }
         case "/v1/recommendations/feedback-tags":
             body = #"{"tags":[]}"#
+        case "/v1/outfits/\(Self.outfit)/share-asset":
+            guard let imageFailureCode else { throw URLError(.unsupportedURL) }
+            imageRequests += 1
+            body = """
+                {"asset_id":"30000000-0000-4000-8000-000000000001",
+                 "generation_status":"failed","error_code":"\(imageFailureCode)"}
+                """
         case "/v1/recommendations/outfits/\(Self.outfit)/wear":
             XCTAssertEqual(request.httpMethod, "POST")
             wear.fulfill()
@@ -89,6 +99,20 @@ final class TodayReadinessTests: XCTestCase {
         )
         let wardrobe = WardrobeStore(api: api)
         return (TodayModel(api: api, wardrobe: wardrobe), wardrobe)
+    }
+
+    @MainActor func testImageAuthorizationFailureStopsLoadingAndPreservesOutfit() async {
+        let transport = TodayTransport(day: JournalDay.today, imageFailureCode: "image_provider_auth_failed")
+        let (model, _) = makeModel(using: transport)
+        let id = TodayTransport.outfit
+        await model.loadGeneratedImage(for: id)
+        XCTAssertFalse(model.generatingOutfits.contains(id))
+        XCTAssertNil(model.outfitImageProgress[id])
+        XCTAssertNil(model.generatedImages[id])
+        XCTAssertTrue(model.outfitImageIssues[id]?.contains("授权异常") == true)
+        XCTAssertTrue(model.outfitImageIssues[id]?.contains("搭配仍然保留") == true)
+        let requests = await transport.imageRequests
+        XCTAssertEqual(requests, 1)
     }
 
     @MainActor func testReadyCardCanRecordWearWhileWardrobeIsStillPaging() async throws {

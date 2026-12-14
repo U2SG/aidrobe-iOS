@@ -60,7 +60,12 @@ final class TodayModel {
     private(set) var generatedImages: [String: URL] = [:]
     private(set) var generatingOutfits: Set<String> = []
     private(set) var outfitImageIssues: [String: String] = [:]
+    private(set) var outfitImageProgress: [String: String] = [:]
     var notice: String?
+
+    func outfitImageProgressText(for outfitID: String) -> String {
+        outfitImageProgress[outfitID] ?? "正在查询搭配图状态…"
+    }
 
     private let api: APIClient
     private let wardrobe: WardrobeStore
@@ -243,7 +248,10 @@ final class TodayModel {
 
     func loadGeneratedImage(for outfitID: String) async {
         guard generatingOutfits.insert(outfitID).inserted else { return }
-        defer { generatingOutfits.remove(outfitID) }
+        defer {
+            generatingOutfits.remove(outfitID)
+            outfitImageProgress.removeValue(forKey: outfitID)
+        }
         do {
             let asset = try await api.send(Endpoints.generatedOutfitImage(outfitID))
             try await displayImage(asset, for: outfitID, reportFailure: false)
@@ -255,7 +263,12 @@ final class TodayModel {
     func generateImage(for outfit: Wire.OutfitResponse) async {
         let id = outfit.outfitId
         guard generatingOutfits.insert(id).inserted else { return }
-        defer { generatingOutfits.remove(id) }
+        defer {
+            generatingOutfits.remove(id)
+            outfitImageProgress.removeValue(forKey: id)
+        }
+        outfitImageIssues[id] = nil
+        outfitImageProgress[id] = "正在提交生成请求…"
         do {
             let asset = try await api.send(Endpoints.generateOutfitImage(id))
             try await displayImage(asset, for: id, reportFailure: true)
@@ -296,13 +309,23 @@ final class TodayModel {
                 outfitImageIssues[outfitID] = "整套图未能通过原照比对"
                 return
             case "failed":
-                outfitImageIssues[outfitID] = "整套图生成失败"
+                outfitImageIssues[outfitID] = asset.errorCode == "image_provider_auth_failed"
+                    ? "生图服务授权异常，暂时无法生成。你的搭配仍然保留，服务恢复后可以重试。"
+                    : "整套图生成失败，原搭配仍然保留"
                 return
+            case "queued":
+                outfitImageProgress[outfitID] = "正在排队，可先查看单品"
+            case "quality_check":
+                outfitImageProgress[outfitID] = "正在核对生成图与原照"
+            case "processing":
+                outfitImageProgress[outfitID] = "正在生成并核对整套图，可先继续聊天"
             default:
-                try await clock.sleep(for: .seconds(3))
-                asset = try await api.send(Endpoints.outfitVisual(asset.assetId))
+                outfitImageProgress[outfitID] = "正在查询搭配图状态…"
             }
+            try await clock.sleep(for: .seconds(3))
+            asset = try await api.send(Endpoints.outfitVisual(asset.assetId))
         }
+        outfitImageIssues[outfitID] = "搭配图还在处理中，稍后打开即可查看"
         if reportFailure { notice = "搭配图还在生成，稍后可以再打开" }
     }
 

@@ -2043,7 +2043,7 @@ private struct StylingCard: View {
             .accessibilityIdentifier("ask.imageMode")
         }
         if actions.generatingOutfits.contains(id) {
-            ProgressView("正在准备整套图…").font(.footnote)
+            ProgressView(actions.outfitImageProgressText(for: id)).font(.footnote)
         } else if let issue = actions.outfitImageIssues[id] {
             Text(issue).font(.footnote).foregroundStyle(Color.secondaryLabel)
         }
