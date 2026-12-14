@@ -479,7 +479,9 @@ struct AskExecutionDetails: Equatable {
         rows.append(contentsOf: facts.filter { $0.id != "fact|context_prepared" })
         let decisions = selected.subagents.filter { $0.name == "aidrobe.ask" }
         if decisions.count == 1, let status = Self.decisionStatus(decisions[0].status, runStatus: selected.status) {
-            rows.append(Row(id: "decision", title: "搭配建议", status: status))
+            // A finished subagent confirms execution only. It may have asked
+            // a question, packed for a trip, or ended without a verified outfit.
+            rows.append(Row(id: "decision", title: "回答处理", status: status))
         }
         for tool in selected.tools where tool.toolCallName == "ui.focus_garment_slot" {
             if let status = Self.focusStatus(tool.status, runStatus: selected.status) {
@@ -766,7 +768,7 @@ struct AskExecutionDetails: Equatable {
         switch status {
         case "running":
             runStatus == "running" ? "处理中" : "未确认完成"
-        case "completed": "已完成"
+        case "completed": "已结束"
         case "failed": runStatus == "cancelled" ? "已停止" : "未完成"
         case "suspended": "已暂停"
         default: nil
