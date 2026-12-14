@@ -44,6 +44,18 @@ enum PackingCopy {
         return "去\(destination)"
     }
 
+    /// Only expose the planner's reasons when they still match the saved
+    /// checklist. An edited list is authoritative even if an old plan survives
+    /// a malformed response or a stale local snapshot.
+    static func dayReasons(_ list: Wire.PackingListResponse, day: Int) -> [String] {
+        let rows = list.items.filter { $0.day == day }
+        guard !rows.isEmpty,
+              let outfit = list.plan?.dailyOutfits?.first(where: { $0.day == day }),
+              rows.allSatisfy({ $0.scene == outfit.occasion }),
+              Set(rows.map(\.itemId)) == Set(outfit.itemIds) else { return [] }
+        return outfit.reasoning
+    }
+
     /// "3 天 · 11月20日出发 · 休闲、商务"
     static func summary(_ list: Wire.PackingListResponse) -> String {
         var parts: [String] = []

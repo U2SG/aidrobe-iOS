@@ -30,3 +30,7 @@ Designer Runtime/2：后端真实隔离环境首次设计及后续只换下装�
 明确单日日期：服务端 runtime/6 固定原始请求的明确日期；新增 design_date_expired 用户反馈，要求重新指定日期，不把过期任务静默改成当天。
 
 旅行行李：沿用现有 scenes 顺序传递逐日场合（旧的循环方案继续可读），逐天展示日历日期、未安排日及服务端天气来源和待确认原因。勾选时以服务端清单/计划为准，不恢复已清除的陈旧计划。日期场合冲突有可操作反馈；最新 App CI 待确认。
+
+## 发布前原生交互验收（2026-12-14）
+
+后端 4c94410 最新全量 2911 passed / 16 skipped，恢复专项 389 passed，CI 12/12；iOS 32916d8 CI 2/2。原生行李页补充逐日理由，仅在保存单品 ID 集及场合与对应 plan 完全一致时显示，明确清单不随新设计自动改动。App-hosted 全部 51/51（.build/native-acceptance-app-1797219826.xcresult）。真实 iPhone 17 Simulator / 隔离 Qwen 验收 testOReleaseCandidateRestoresTripAndContinuesDesign 1/1（.build/native-real-final-1797220584.xcresult；94.673s），恢复已有北京三日清单、显示第 2 天沿用原设计、原生输入局部修改、实际流式文本、已提交设计、重启恢复均通过。真实 Run 57AF0C0A-7D86-44DA-9F77-E33F748E91BC completed/committed；qwen3.8-flash 三轮 13408 文本 token；revision 3→4，目标日 2026-12-15 保持，只换白上衣为蓝色羊毛上衣，其他三件 ID 完全不变；已保存 packing cbfcf7ea-9d8a-52e1-a67c-7cdc33a1bd94 的 12 条记录、原 styling revision 引用保持不变。验收前环境 guard 正确拦截旧账号安装，修正实际安装和衣橱 API envelope 后成功；重复启动发现 revision 已为 4，安全拒绝，不重复提交。该 opt-in 用例会消耗一次真实模型请求，仅允许明确的隔离合成夹具；复验需准备新夹具，不能重置现有会话以掩盖结果。旧 snapshot / 历史 plan 不自动覆盖，天气仍未配置实际供应商。此次无后端生产代码修改、无迁移、未合并或正式部署。最新 iOS 远端 CI 仍须按提交核验。

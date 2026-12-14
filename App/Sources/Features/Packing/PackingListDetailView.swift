@@ -36,6 +36,11 @@ struct PackingListDetailView: View {
                     if let summary = list.plan?.weatherSummary {
                         Text(summary).font(.caption).foregroundStyle(Color.secondaryLabel)
                     }
+                    if list.stylingRevisionId != nil {
+                        Text("这份清单保留生成时的搭配，不会随对话中的新设计自动更新。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondaryLabel)
+                    }
                 }
                 if pieces.isEmpty {
                     Text("衣橱里的衣服还不够排出这趟行程。先放进几件上装、下装和鞋，再排一次。")
@@ -117,6 +122,8 @@ struct PackingListDetailView: View {
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: piece.isPacked)
         .accessibilityAddTraits(piece.isPacked ? .isSelected : [])
+        .accessibilityIdentifier("packing.piece.\(piece.itemID.lowercased())")
+        .accessibilityValue(piece.isPacked ? "已装包" : "未装包")
     }
 
     private func wornOn(_ days: [Int], totalDays: Int?) -> String {
@@ -160,6 +167,13 @@ struct PackingListDetailView: View {
                             }
                         }
                         .scrollIndicators(.hidden)
+                        let reasons = PackingCopy.dayReasons(list, day: day)
+                        if !reasons.isEmpty {
+                            Text(reasons.joined(separator: "；"))
+                                .font(.caption)
+                                .foregroundStyle(Color.secondaryLabel)
+                                .accessibilityIdentifier("packing.day.\(day).reasons")
+                        }
                     }
                 }
             }

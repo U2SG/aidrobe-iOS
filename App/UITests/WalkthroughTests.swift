@@ -823,8 +823,160 @@ final class RealDataSimulatorUITests: XCTestCase {
         try shot("09-history-reopened")
     }
 
-    /// Read-only acceptance: reopen a previously completed Ask in the
-    /// disposable Durable stack. No provider request or new Run is submitted.
+    /// One paid continuation against a verified synthetic wardrobe and saved trip.
+    /// The original trip must remain attached to its original design revision.
+    func testOReleaseCandidateRestoresTripAndContinuesDesign() async throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["AIDROBE_NATIVE_ACCEPTANCE_UI"] == "1")
+        continueAfterFailure = false
+        let owner = try XCTUnwrap(env["AIDROBE_NATIVE_ACCEPTANCE_USER_ID"])
+        let conversationID = try XCTUnwrap(env["AIDROBE_NATIVE_ACCEPTANCE_CONVERSATION_ID"])
+        let packingID = try XCTUnwrap(env["AIDROBE_NATIVE_ACCEPTANCE_PACKING_ID"])
+        let marker = try XCTUnwrap(env["AIDROBE_NATIVE_ACCEPTANCE_HISTORY_MARKER"])
+        let oldTop = try XCTUnwrap(env["AIDROBE_NATIVE_ACCEPTANCE_OLD_TOP_ID"]).lowercased()
+        let newTop = try XCTUnwrap(env["AIDROBE_NATIVE_ACCEPTANCE_NEW_TOP_ID"]).lowercased()
+        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:18084"))
+        let runner = Bundle.main.bundleURL
+        let apps = runner.deletingLastPathComponent().deletingLastPathComponent()
+        let installed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil)
+            .lazy.compactMap {
+                NSDictionary(contentsOf: $0.appending(path: "Aidrobe.app/Info.plist")) as? [String: Any]
+            }.first { $0["CFBundleIdentifier"] as? String == "app.aidrobe.ios" })
+        guard installed["AIDROBE_APP_ENV"] as? String == "development",
+              installed["AIDROBE_API_BASE_URL"] as? String == base.absoluteString,
+              (installed["AIDROBE_DEV_USER_ID"] as? String)?.lowercased() == owner.lowercased()
+        else { return XCTFail("Refusing to run outside the isolated fixture") }
+
+        func read(_ path: String) async throws -> [String: Any] {
+            var request = URLRequest(url: base.appending(path: path), timeoutInterval: 15)
+            request.setValue(owner, forHTTPHeaderField: "X-User-Id")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, path)
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return root["data"] as? [String: Any] ?? root
+        }
+        func styling(_ conversation: [String: Any]) throws -> (Int, Set<String>) {
+            let value = try XCTUnwrap(conversation["styling"] as? [String: Any])
+            let outfit = try XCTUnwrap(value["outfit"] as? [String: Any])
+            let pieces = try XCTUnwrap(outfit["items"] as? [[String: Any]])
+            return (try XCTUnwrap(value["revision"] as? Int),
+                    Set(pieces.compactMap { ($0["item_id"] as? String)?.lowercased() }))
+        }
+        func selection(_ packing: [String: Any]) throws -> [String] {
+            let rows = try XCTUnwrap(packing["items"] as? [[String: Any]])
+            return rows.compactMap { row in
+                guard let id = row["item_id"] as? String, let day = row["day"] as? Int,
+                      let scene = row["scene"] as? String else { return nil }
+                return "\(day)|\(scene)|\(id.lowercased())"
+            }.sorted()
+        }
+        let wardrobe = try await read("v1/wardrobe-items")
+        let pieces = try XCTUnwrap(wardrobe["items"] as? [[String: Any]])
+        // This test may only send one new design turn against synthetic clothes.
+        XCTAssertEqual(pieces.count, 10)
+        XCTAssertTrue(pieces.allSatisfy { ($0["title"] as? String)?.hasPrefix("fixture ") == true })
+        let before = try await read("v1/ask/conversations/\(conversationID)")
+        let (priorRevision, priorPieces) = try styling(before)
+        XCTAssertEqual(priorRevision, 3)
+        XCTAssertTrue(priorPieces.contains(oldTop) && !priorPieces.contains(newTop))
+        let originalPacking = try await read("v1/packing-lists/\(packingID)")
+        XCTAssertEqual(originalPacking["conversation_id"] as? String, conversationID)
+        let packingSelection = try selection(originalPacking)
+        XCTAssertEqual(packingSelection.count, 12)
+
+        try launch()
+        tab("问问")
+        XCTAssertTrue(input.waitForExistence(timeout: 15))
+        let newConversation = app.buttons["新对话"].firstMatch
+        if newConversation.exists && newConversation.isEnabled { newConversation.tap() }
+        let history = app.buttons["ask.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 12))
+        history.tap()
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", marker)).firstMatch
+        if !row.waitForExistence(timeout: 5) {
+            let search = app.searchFields.firstMatch
+            XCTAssertTrue(search.waitForExistence(timeout: 5))
+            search.tap()
+            search.typeText(marker)
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        row.tap()
+
+        let packingLink = app.buttons["ask.packingList"].firstMatch
+        XCTAssertTrue(packingLink.waitForExistence(timeout: 25))
+        show(packingLink)
+        try shot("O01-restored-design-and-trip")
+        packingLink.tap()
+        let title = app.staticTexts["去北京"]
+        XCTAssertTrue(title.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "非已核实预报")).firstMatch.exists)
+        let day2 = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "第 2 天 · 12月15日")).firstMatch
+        show(day2)
+        let reasons = app.staticTexts["packing.day.2.reasons"].firstMatch
+        XCTAssertTrue(reasons.exists)
+        XCTAssertTrue(reasons.label.contains("沿用设计对话里保存的搭配"))
+        try shot("O02-saved-calendar-day-and-evidence")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 15))
+        if !input.isHittable { show(input) }
+        let question = "只把上衣换成蓝色羊毛上衣，其他衣物全部保持不变。仍是2026-12-15正式商务活动，不需要查询天气。"
+        input.tap()
+        input.typeText(question)
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: send)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 15), .completed)
+        send.tap()
+        let questionRow = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "ask.question.", question
+        )).firstMatch
+        XCTAssertTrue(questionRow.waitForExistence(timeout: 20))
+        let runID = String(questionRow.identifier.dropFirst("ask.question.".count))
+        XCTAssertNotNil(UUID(uuidString: runID))
+        print("NATIVE_ACCEPTANCE_RUN=\(runID)")
+        try shot("O03-native-followup-submitted")
+        let liveMessage = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "ask.durable.liveMessage.")
+        ).firstMatch
+        let deadline = Date().addingTimeInterval(100)
+        var terminal: [String: Any] = [:]
+        var sawLive = false
+        while Date() < deadline {
+            if !sawLive && liveMessage.exists {
+                sawLive = true
+                try shot("O04-native-live-text")
+            }
+            terminal = try await read("platform/v1/runs/\(runID)")
+            if ["completed", "failed", "interrupted", "cancelled"].contains(terminal["status"] as? String ?? "") {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(700))
+        }
+        XCTAssertEqual(terminal["status"] as? String, "completed")
+        XCTAssertEqual(terminal["outcome_code"] as? String, "committed")
+        let after = try await read("v1/ask/conversations/\(conversationID)")
+        let (revision, currentPieces) = try styling(after)
+        XCTAssertEqual(revision, priorRevision + 1)
+        XCTAssertEqual(currentPieces, priorPieces.subtracting([oldTop]).union([newTop]))
+        let revised = app.descendants(matching: .any)["ask.stylingRevision.\(revision)"].firstMatch
+        XCTAssertTrue(revised.waitForExistence(timeout: 25))
+        let samePacking = try await read("v1/packing-lists/\(packingID)")
+        XCTAssertEqual(try selection(samePacking), packingSelection)
+        XCTAssertEqual(samePacking["styling_revision_id"] as? String, originalPacking["styling_revision_id"] as? String)
+        try shot("O05-new-design-original-packing-retained")
+        app.terminate()
+        try launch()
+        tab("问问")
+        XCTAssertTrue(app.staticTexts.matching(identifier: questionRow.identifier).firstMatch.waitForExistence(timeout: 25)
+                      || app.descendants(matching: .any)["ask.stylingRevision.\(revision)"].firstMatch
+                          .waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["ask.packingList"].firstMatch.waitForExistence(timeout: 20))
+        let reopened = try await read("v1/ask/conversations/\(conversationID)")
+        let messages = try XCTUnwrap(reopened["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.filter { $0["role"] as? String == "user" && $0["content"] as? String == question }.count, 1)
+        XCTAssertEqual(try styling(reopened).0, revision)
+        print("NATIVE_ACCEPTANCE_REVISION=\(revision) LIVE_TEXT_OBSERVED=\(sawLive)")
+        try shot("O06-relaunch-continuity")
+    }
+
     func testExecutionDetailsRestoredDisclosure() throws {
         let env = ProcessInfo.processInfo.environment
         try XCTSkipUnless(env["AIDROBE_EXECUTION_DETAILS_UI"] == "1")
