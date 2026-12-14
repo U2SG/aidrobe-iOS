@@ -190,6 +190,8 @@ struct AskAssistantFeedback: Equatable {
                     title = "本对话参考资料已更改或失效，请重新确认。"
                 case "design_setup_rejected":
                     title = "这次未能确认设计范围，原搭配已保留。请说明要调整和保留的衣物。"
+                case "design_date_expired":
+                    title = "原请求的日期已经过去。请重新指定穿搭日期。"
                 default: title = "这次没有完成，可以稍后再问。"
                 }
             }

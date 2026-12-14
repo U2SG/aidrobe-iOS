@@ -275,6 +275,20 @@ final class DurableAskIntegrationTests: XCTestCase {
         XCTAssertFalse(feedback.title.contains("private"))
     }
 
+    func testExpiredDesignDateExplainsHowToContinue() throws {
+        let runtime = try JSONValue.parse(#"""
+        {"runs":{"ask":{"status":"failed","activities":{},"tools":{},"subagents":{},"steps":{},"interrupts":{},
+          "error":{"code":"design_date_expired","message":"internal"}}}}
+        """#)
+        let projection = ThreadProjectionState(runtimeProjection: runtime, runEndSeqs: ["ask": 8])
+        let feedback = AskAssistantFeedback(
+            runs: Array(projection.runs.values), requestedRunID: "ask",
+            commitStatus: .confirmed, commitBelongsToPreviousTurn: true
+        )
+        XCTAssertEqual(feedback.phase, .failed)
+        XCTAssertEqual(feedback.title, "原请求的日期已经过去。请重新指定穿搭日期。")
+    }
+
     func testAssistantFeedbackHidesReceiptAndChildRunsAndKeepsCurrentFailureSemantics() throws {
         let pendingReceipt = try JSONValue.parse(#"""
         {"runs":{
