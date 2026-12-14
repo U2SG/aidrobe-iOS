@@ -142,7 +142,7 @@ struct NewTripSheet: View {
     @State private var days: Int
     @State private var hasDate = false
     @State private var departure = Date.now
-    @State private var scenes: Set<String> = ["casual"]
+    @State private var dayScenes: [String]
     @State private var weather = ""
     @State private var lastRequest: Wire.CreatePackingListRequest?
     @State private var requestID = UUID().uuidString
@@ -154,7 +154,9 @@ struct NewTripSheet: View {
         self.model = model
         self.source = source
         self.onCreated = onCreated
-        _days = State(initialValue: suggestedDays.map { min(14, max(1, $0)) } ?? 3)
+        let initialDays = suggestedDays.map { min(14, max(1, $0)) } ?? 3
+        _days = State(initialValue: initialDays)
+        _dayScenes = State(initialValue: PackingCopy.resizedSchedule([], days: initialDays))
     }
 
     var body: some View {
@@ -169,21 +171,27 @@ struct NewTripSheet: View {
                     }
                 }
                 Section {
-                    FlowLayout {
-                        ForEach(PackingCopy.scenes, id: \.key) { scene in
-                            Chip(title: scene.title, isSelected: scenes.contains(scene.key)) {
-                                scenes.formSymmetricDifference([scene.key])
+                    ForEach(dayScenes.indices, id: \.self) { index in
+                        Picker(
+                            PackingCopy.dayTitle(index + 1, departure: hasDate ? PackingModel.calendarDay(departure) : nil),
+                            selection: $dayScenes[index]
+                        ) {
+                            ForEach(PackingCopy.scenes, id: \.key) { scene in
+                                Text(scene.title).tag(scene.key)
                             }
                         }
+                        .accessibilityIdentifier("packing.dayScene.\(index + 1)")
                     }
-                    .padding(.vertical, 4)
                 } header: {
-                    Text("会有哪些场合")
+                    Text("每天的场合")
                 } footer: {
-                    Text("每天轮流按这些场合来搭。")
+                    Text("按实际日期逐天安排；有已保存的搭配时，请确保对应日期的场合一致。")
                 }
-                Section("那边的天气") {
-                    TextField("比如：冷、有雨（可以不填）", text: $weather)
+                Section("预计天气") {
+                    TextField("比如：4度、无雨（可以不填）", text: $weather)
+                    Text("优先参考可用的目的地预报；没有预报的日期使用这里填写的条件。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -200,11 +208,14 @@ struct NewTripSheet: View {
                         ProgressView()
                     } else {
                         Button("排出来", action: submit)
-                            .disabled(scenes.isEmpty)
+                            .disabled(dayScenes.count != days)
                     }
                 }
             }
             .toast(Binding(get: { model.notice }, set: { model.notice = $0 }))
+            .onChange(of: days) { _, count in
+                dayScenes = PackingCopy.resizedSchedule(dayScenes, days: count)
+            }
         }
         .presentationDetents([.large])
         .interactiveDismissDisabled(model.isCreating)
@@ -216,7 +227,7 @@ struct NewTripSheet: View {
         var request = Wire.CreatePackingListRequest(
             destination: place.isEmpty ? nil : place,
             days: days,
-            scenes: PackingCopy.scenes.map(\.key).filter(scenes.contains),
+            scenes: dayScenes,
             weatherHint: hint.isEmpty ? nil : hint,
             departureDate: hasDate ? PackingModel.calendarDay(departure) : nil
         )

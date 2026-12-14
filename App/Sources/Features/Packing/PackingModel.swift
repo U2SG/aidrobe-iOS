@@ -13,6 +13,32 @@ enum PackingCopy {
         scenes.first { $0.key == key.lowercased() }?.title ?? "日常"
     }
 
+    static func dayScenes(_ scenes: [String], days: Int) -> [String] {
+        let count = max(0, min(days, 90))
+        let choices = scenes.isEmpty ? ["casual"] : scenes
+        return (0..<count).map { choices[$0 % choices.count] }
+    }
+
+    static func resizedSchedule(_ scenes: [String], days: Int) -> [String] {
+        let count = max(0, min(days, 90))
+        return Array(scenes.prefix(count)) + Array(repeating: "casual", count: max(0, count - scenes.count))
+    }
+
+    static func dayTitle(_ day: Int, departure: String?) -> String {
+        guard let departure else { return "第 \(day) 天" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let start = formatter.date(from: departure),
+              let date = calendar.date(byAdding: .day, value: day - 1, to: start) else { return "第 \(day) 天" }
+        let parts = calendar.dateComponents([.month, .day], from: date)
+        return "第 \(day) 天 · \(parts.month ?? 0)月\(parts.day ?? 0)日"
+    }
+
     static func title(_ list: Wire.PackingListResponse) -> String {
         guard let destination = list.destination, !destination.isEmpty else { return "这趟出门" }
         return "去\(destination)"
@@ -23,7 +49,11 @@ enum PackingCopy {
         var parts: [String] = []
         if let days = list.days { parts.append("\(days) 天") }
         if let day = Garment.day(list.departureDate) { parts.append("\(day)出发") }
-        if !list.scenes.isEmpty { parts.append(list.scenes.map(scene).joined(separator: "、")) }
+        let occasions = list.scenes.reduce(into: [String]()) { result, key in
+            let label = scene(key)
+            if !result.contains(label) { result.append(label) }
+        }
+        if !occasions.isEmpty { parts.append(occasions.joined(separator: "、")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -145,7 +175,9 @@ final class PackingModel {
             guard isCurrent else { return nil }
             switch (error.status, error.reason) {
             case (422, "packing_scene_mismatch"):
-                notice = "这套搭配不适合第一天的场合。可以调整行程场合，或回到对话换一套。"
+                notice = "行程里没有与这套搭配匹配的场合。可以调整每日场合，或回到对话换一套。"
+            case (422, "packing_date_scene_mismatch"):
+                notice = "已保存搭配的日期与当天行程场合不一致。请调整该日场合，或回到对话修改搭配。"
             case (422, "packing_season_mismatch"):
                 notice = "这套搭配不适合出发时的季节。可以调整出发日期，或回到对话换一套。"
             case (409, "packing_request_conflict"):
@@ -185,10 +217,10 @@ final class PackingModel {
             guard isCurrent, let current = lists.firstIndex(where: { $0.packingListId == listID }) else { return }
             unsaved.remove(listID)
             do {
-                var saved = try await api.send(Endpoints.updatePackingList(listID, items: lists[current].items))
+                let saved = try await api.send(Endpoints.updatePackingList(listID, items: lists[current].items))
                 guard isCurrent else { return }
-                // Keep the plan we already have if the update response leaves it out.
-                if saved.plan == nil { saved.plan = confirmed.plan }
+                // The server is authoritative. A cleared plan must stay cleared
+                // even if a concurrent edit changed the actual checklist.
                 confirmed = saved
                 // Newer ticks are still only local; don't overwrite them with this response.
                 if !unsaved.contains(listID), let latest = lists.firstIndex(where: { $0.packingListId == listID }) {
