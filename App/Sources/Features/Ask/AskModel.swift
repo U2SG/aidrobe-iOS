@@ -197,6 +197,7 @@ final class AskModel {
         var styling: Wire.StylingResponse?
         var weatherContexts: [Wire.AskWeatherContext]
         var tripIntent: Wire.AskTripIntent?
+        var failureReason: String?
         var needsOutfitUpdate: Bool
         var requestID: String
         var conversationID: String?
@@ -206,10 +207,26 @@ final class AskModel {
         var inspirationOnly: Bool
         var needsRebase = false
 
+        // Recovery is a deliberate action on the original failed turn. Repeated
+        // taps, including after a lost response, use the same packing key.
+        func recoveryRequest(conversationID: String) -> Wire.CreatePackingListRequest? {
+            guard failureReason != nil, case let .answered(sessionID?, _, _) = state,
+                  let intent = tripIntent, intent.isTrip,
+                  let days = intent.durationDays, (2...90).contains(days),
+                  let destination = intent.destination, !destination.isEmpty,
+                  let scene = intent.scene, intent.departureDate == nil, styling == nil else { return nil }
+            var request = Wire.CreatePackingListRequest(destination: destination, days: days, scenes: [scene])
+            request.conversationId = conversationID
+            request.expectedRevision = 0
+            request.requestId = sessionID
+            request.singleOutfit = intent.singleOutfit
+            return request
+        }
+
         init(
             id: UUID = UUID(), createdAt: Date = .now, question: String, state: State, styling: Wire.StylingResponse? = nil,
             weatherContexts: [Wire.AskWeatherContext] = [], tripIntent: Wire.AskTripIntent? = nil,
-            needsOutfitUpdate: Bool = false,
+            failureReason: String? = nil, needsOutfitUpdate: Bool = false,
             conversationID: String? = nil, expectedRevision: Int? = nil, baseOutfitID: String? = nil,
             inspirationID: String? = nil, inspirationOnly: Bool = false
         ) {
@@ -220,6 +237,7 @@ final class AskModel {
             self.styling = styling
             self.weatherContexts = weatherContexts
             self.tripIntent = tripIntent
+            self.failureReason = failureReason
             self.needsOutfitUpdate = needsOutfitUpdate
             self.requestID = id.uuidString
             self.conversationID = conversationID
@@ -394,6 +412,7 @@ final class AskModel {
             entries[index].styling = answer.styling
             entries[index].weatherContexts = answer.weatherContexts ?? []
             entries[index].tripIntent = answer.tripIntent
+            entries[index].failureReason = answer.failureReason
             entries[index].needsOutfitUpdate = answer.designBrief?.needsOutfitUpdate == true
             baseOutfit = nil
             conversationID = answer.conversationId ?? conversationID
@@ -453,6 +472,27 @@ final class AskModel {
     func beginDesign(from inspiration: Wire.InspirationResponse) {
         resetConversation()
         self.inspiration = inspiration
+    }
+
+    func packingRecovery(for entry: Entry) -> Wire.CreatePackingListRequest? {
+        guard entry.id == entries.last?.id, let conversationID,
+              packingListID == nil, (expectedRevision ?? 0) == 0,
+              !needsLatestVersion, !hasUnresolvedQuestion else { return nil }
+        return entry.recoveryRequest(conversationID: conversationID)
+    }
+
+    func recoverPacking(_ entry: Entry) async {
+        guard !isBusy, accountGeneration == AccountLocalData.generation,
+              let request = packingRecovery(for: entry) else { return }
+        let expectedEpoch = epoch
+        let id = await packing.create(request)
+        guard isCurrent(expectedEpoch), conversationID == request.conversationId,
+              entries.last?.id == entry.id, !Task.isCancelled else { return }
+        if let id {
+            didCreatePackingList(id)
+        } else {
+            notice = packing.notice ?? "清单暂时没生成，可以按原要求再试一次。"
+        }
     }
 
     func didCreatePackingList(_ id: String) {
@@ -602,7 +642,8 @@ final class AskModel {
                 state: .answered(
                     sessionID: item.askSessionId, text: item.answer ?? "",
                     garments: garments(ids: item.itemRefs ?? [], snapshots: item.itemRefSnapshots ?? [])
-                ), styling: item.styling, weatherContexts: item.weatherContexts ?? [], tripIntent: item.tripIntent
+                ), styling: item.styling, weatherContexts: item.weatherContexts ?? [], tripIntent: item.tripIntent,
+                failureReason: item.failureReason
             )]
         }
     }
@@ -682,7 +723,8 @@ final class AskModel {
                         sessionID: message.askSessionId, text: message.content,
                         garments: garments(ids: ids, snapshots: message.itemRefSnapshots ?? [])
                     ), styling: message.styling, weatherContexts: message.weatherContexts ?? [],
-                    tripIntent: message.tripIntent, needsOutfitUpdate: message.designBrief?.needsOutfitUpdate == true
+                    tripIntent: message.tripIntent, failureReason: message.failureReason,
+                    needsOutfitUpdate: message.designBrief?.needsOutfitUpdate == true
                 ))
                 question = nil
             }

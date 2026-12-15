@@ -437,6 +437,15 @@ struct AskView<Tools: View>: View {
                                 resolutionError: provisional?.id == entry.id && durable?.submittedTurnAwaitingProjection == false
                                     ? durable?.answerResolutionError : nil,
                                 onRetryResolution: { durable?.retryResolveConfirmedAnswer() },
+                                allowRecovery: durable?.hasUnsettledSubmission != true && durable?.isSending != true,
+                                onEditQuestion: {
+                                    guard draft.isEmpty, attachments.isEmpty else {
+                                        model.notice = "输入框里还有草稿，先保留你写的内容。"
+                                        return
+                                    }
+                                    draft = entry.question
+                                    isTyping = true
+                                },
                                 onStructuredComponentsPresented: { canonical in
                                     durable?.recordStructuredComponentsPresented(entryID: entry.id, canonical: canonical)
                                 },
@@ -525,6 +534,11 @@ struct AskView<Tools: View>: View {
                     if durable?.submittedTurn == nil || followsSubmittedTurn {
                         scrollPosition.scrollTo(id: AskScrollTarget.turn(id), anchor: .top)
                     }
+                }
+            }
+            .onChange(of: model.packingListID) { _, id in
+                if let id, followsSubmittedTurn, focusRequest == nil {
+                    scrollPosition.scrollTo(id: AskScrollTarget.packingList(id), anchor: .center)
                 }
             }
             .onChange(of: durable?.submittedTurn?.runID) { _, id in
@@ -1442,9 +1456,11 @@ struct AskView<Tools: View>: View {
         )
 
         VStack(alignment: .leading, spacing: Spacing.tight) {
-            AskAssistantFeedbackRow(feedback: feedback, onCancel: { runID in
-                Task { await durable.cancelRun(runID) }
-            })
+            if feedback.phase != .saved || (model?.entries.last?.failureReason == nil && model?.packingList == nil) {
+                AskAssistantFeedbackRow(feedback: feedback, onCancel: { runID in
+                    Task { await durable.cancelRun(runID) }
+                })
+            }
             if let details = executionDetails {
                 AskExecutionDetailsView(details: details)
                     .id(details.runID)
@@ -2454,7 +2470,7 @@ private struct AskTripComponent: View {
             Text(facts.isEmpty ? "可以补充行程，按天安排衣物。" : facts)
                 .font(.subheadline)
                 .foregroundStyle(Color.secondaryLabel)
-            Button("创建行李清单", systemImage: "plus") {
+            Button("核对行程", systemImage: "calendar") {
                 onCreate()
             }
             .buttonStyle(.glass)
@@ -2484,6 +2500,8 @@ private struct AskEntryView: View {
     var isResolving = false
     var resolutionError: String? = nil
     var onRetryResolution: () -> Void = {}
+    var allowRecovery = true
+    var onEditQuestion: () -> Void = {}
     var onStructuredComponentsPresented: (Bool) -> Void = { _ in }
     var onTrip: (Wire.AskTripIntent) -> Void = { _ in }
 
@@ -2512,13 +2530,15 @@ private struct AskEntryView: View {
                         .font(.footnote)
                         .foregroundStyle(Color.secondaryLabel)
                 }
+                let recovery = model.packingRecovery(for: entry)
+                let hasList = model.packingAnchorEntryID == entry.id
                 let composition = AskAnswerComposition(
-                    text: text,
+                    text: answerCopy(text, recovery: recovery, hasList: hasList),
                     weatherContexts: entry.weatherContexts,
                     styling: entry.styling,
                     needsOutfitUpdate: entry.needsOutfitUpdate,
                     garments: garments,
-                    tripIntent: model.packingAnchorEntryID == entry.id ? nil : entry.tripIntent
+                    tripIntent: hasList || recovery != nil ? nil : entry.tripIntent
                 )
                 AskAnswerComponentsView(
                     composition: composition,
@@ -2551,6 +2571,27 @@ private struct AskEntryView: View {
                             .foregroundStyle(Color.accent)
                             .accessibilityIdentifier("ask.durable.retryResolveAnswer")
                     }
+                } else if entry.failureReason != nil && !hasList && entry.id == model.entries.last?.id {
+                    HStack(spacing: Spacing.control) {
+                        if recovery != nil {
+                            Button {
+                                Task { await model.recoverPacking(entry) }
+                            } label: {
+                                if model.packing.isCreating {
+                                    ProgressView("正在打包…")
+                                } else {
+                                    Label("按原要求打包", systemImage: "suitcase.rolling")
+                                }
+                            }
+                            .buttonStyle(.glass)
+                            .accessibilityIdentifier("ask.retryPacking")
+                        }
+                        Button("修改问题", systemImage: "pencil", action: onEditQuestion)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accent)
+                            .accessibilityIdentifier("ask.editFailedQuestion")
+                    }
+                    .disabled(!allowRecovery || model.isBusy)
                 } else if model.canGiveFeedback(entry) { feedback }
             case .unavailable:
                 note("问问暂时还答不了，可以稍后重试。")
@@ -2560,6 +2601,22 @@ private struct AskEntryView: View {
                 recovery
             }
         }
+    }
+
+    private func answerCopy(
+        _ original: String, recovery: Wire.CreatePackingListRequest?, hasList: Bool
+    ) -> String {
+        if let recovery {
+            let shared = recovery.singleOutfit == true ? "，只带一套" : ""
+            return "上次没能生成清单。\(recovery.destination ?? "附近")玩 \(recovery.days) 天\(shared)，可以直接按原要求打包。"
+        }
+        if hasList, entry.failureReason != nil, let list = model.packingList {
+            if list.items.isEmpty { return "清单已建好，衣橱里暂时没找到合适的搭配。" }
+            return list.departureDate == nil
+                ? "已经按当季选好衣物。出发日期未定，没参考天气预报。"
+                : "已按行程重新打包，下面可以查看每天的搭配。"
+        }
+        return original
     }
 
     private var recovery: some View {

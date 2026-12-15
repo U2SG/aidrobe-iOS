@@ -106,6 +106,17 @@ struct PackingDesignSource: Identifiable {
 }
 
 extension Wire.PackingListResponse {
+    var sharesOneOutfit: Bool {
+        guard let days, (2...90).contains(days), !items.isEmpty else { return false }
+        let grouped = Dictionary(grouping: items, by: \.day)
+        guard grouped.count == days, let first = grouped[1], !first.isEmpty else { return false }
+        let ids = Set(first.map(\.itemId))
+        return (2...days).allSatisfy { day in
+            guard let rows = grouped[day] else { return false }
+            return Set(rows.map(\.itemId)) == ids
+        }
+    }
+
     /// Unique garments in first-use order. The list stores one row per day a
     /// piece is worn; it counts as packed only when every row says so.
     var pieces: [PackingPiece] {

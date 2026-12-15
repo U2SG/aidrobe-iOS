@@ -143,6 +143,7 @@ struct NewTripSheet: View {
     @State private var hasDate = false
     @State private var departure = Date.now
     @State private var dayScenes: [String]
+    @State private var singleOutfit: Bool
     @State private var weather = ""
     @State private var lastRequest: Wire.CreatePackingListRequest?
     @State private var requestID = UUID().uuidString
@@ -161,6 +162,7 @@ struct NewTripSheet: View {
         _departure = State(initialValue: date ?? .now)
         let scene = PackingCopy.scenes.first { $0.key == intent?.scene }?.key ?? "casual"
         _days = State(initialValue: initialDays)
+        _singleOutfit = State(initialValue: intent?.singleOutfit == true && (source?.revision ?? 0) == 0)
         _dayScenes = State(initialValue: Array(repeating: scene, count: initialDays))
     }
 
@@ -176,9 +178,14 @@ struct NewTripSheet: View {
                     }
                 }
                 Section {
-                    ForEach(dayScenes.indices, id: \.self) { index in
+                    if days > 1 && (source?.revision ?? 0) == 0 {
+                        Toggle("全程穿同一套", isOn: $singleOutfit)
+                    }
+                    ForEach(0..<(singleOutfit ? 1 : dayScenes.count), id: \.self) { index in
                         Picker(
-                            PackingCopy.dayTitle(index + 1, departure: hasDate ? PackingModel.calendarDay(departure) : nil),
+                            singleOutfit ? "全程场合" : PackingCopy.dayTitle(
+                                index + 1, departure: hasDate ? PackingModel.calendarDay(departure) : nil
+                            ),
                             selection: $dayScenes[index]
                         ) {
                             ForEach(PackingCopy.scenes, id: \.key) { scene in
@@ -188,9 +195,9 @@ struct NewTripSheet: View {
                         .accessibilityIdentifier("packing.dayScene.\(index + 1)")
                     }
                 } header: {
-                    Text("每天的场合")
+                    Text(singleOutfit ? "出行场合" : "每天的场合")
                 } footer: {
-                    Text("按实际日期逐天安排；有已保存的搭配时，请确保对应日期的场合一致。")
+                    Text(singleOutfit ? "只选一套衣物，清单里每件只计一次。" : "按日期安排场合，已保存的搭配会保留在对应日期。")
                 }
                 Section("预计天气") {
                     TextField("比如：4度、无雨（可以不填）", text: $weather)
@@ -220,6 +227,7 @@ struct NewTripSheet: View {
             }
             .toast(Binding(get: { model.notice }, set: { model.notice = $0 }))
             .onChange(of: days) { _, count in
+                if count == 1 { singleOutfit = false }
                 dayScenes = PackingCopy.resizedSchedule(dayScenes, days: count)
             }
         }
@@ -233,10 +241,11 @@ struct NewTripSheet: View {
         var request = Wire.CreatePackingListRequest(
             destination: place.isEmpty ? nil : place,
             days: days,
-            scenes: dayScenes,
+            scenes: singleOutfit ? Array(dayScenes.prefix(1)) : dayScenes,
             weatherHint: hint.isEmpty ? nil : hint,
             departureDate: hasDate ? PackingModel.calendarDay(departure) : nil
         )
+        if singleOutfit { request.singleOutfit = true }
         if let source {
             request.conversationId = source.conversationID
             request.expectedRevision = source.revision

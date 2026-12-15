@@ -241,7 +241,7 @@ struct AskAssistantFeedbackRow: View {
                         .font(.footnote)
                         .foregroundStyle(Color.warning)
                 }
-                Text(feedback.title)
+                Text(feedback.phase == .saved ? "对话已保存" : feedback.title)
                     .font(.footnote)
                     .foregroundStyle(feedback.isIssue ? Color.label : Color.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
@@ -863,6 +863,7 @@ private struct AskCandidateComparisonView: View {
 struct AskExecutionDetailsView: View {
     let details: AskExecutionDetails
     @State private var expanded: Bool
+    @State private var userToggled = false
 
     init(details: AskExecutionDetails) {
         self.details = details
@@ -872,6 +873,7 @@ struct AskExecutionDetailsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.tight) {
             Button {
+                userToggled = true
                 expanded.toggle()
             } label: {
                 HStack(spacing: Spacing.control) {
@@ -898,6 +900,9 @@ struct AskExecutionDetailsView: View {
             .accessibilityLabel("思考与搭配过程")
             .accessibilityValue(expanded ? "已展开" : "已折叠")
             .accessibilityIdentifier("ask.executionDetails")
+            .onChange(of: details.isActive) { _, active in
+                if !active && !userToggled { expanded = false }
+            }
 
             if expanded {
                 VStack(alignment: .leading, spacing: Spacing.tight) {

@@ -48,6 +48,48 @@ final class PackingScheduleTests: XCTestCase {
         XCTAssertNil(PackingDesignSource.ask(nil, revision: nil))
     }
 
+    @MainActor
+    func testFailedTripRecoveryUsesOriginalTurnOnceWithNoAssumedDate() throws {
+        let intent = try JSONDecoder().decode(Wire.AskTripIntent.self, from: Data(#"""
+        {"is_trip":true,"duration_days":2,"destination":"附近","scene":"casual","single_outfit":true}
+        """#.utf8))
+        let session = UUID().uuidString
+        var entry = AskModel.Entry(
+            question: "我想在附近玩两天，打包一套衣服",
+            state: .answered(sessionID: session, text: "生成失败", garments: []),
+            tripIntent: intent, failureReason: "invalid_output"
+        )
+        let request = try XCTUnwrap(entry.recoveryRequest(conversationID: "original"))
+        XCTAssertEqual(request, entry.recoveryRequest(conversationID: "original"))
+        XCTAssertEqual(request.requestId, session)
+        XCTAssertEqual(request.conversationId, "original")
+        XCTAssertEqual(request.expectedRevision, 0)
+        XCTAssertEqual(request.destination, "附近")
+        XCTAssertEqual(request.days, 2)
+        XCTAssertEqual(request.singleOutfit, true)
+        XCTAssertNil(request.departureDate)
+        entry.failureReason = nil
+        XCTAssertNil(entry.recoveryRequest(conversationID: "original"))
+        entry.failureReason = "invalid_output"
+        entry.tripIntent?.departureDate = "2026-12-23"
+        XCTAssertNil(entry.recoveryRequest(conversationID: "original"))
+    }
+
+    func testSharedOutfitPreviewRequiresEveryDayAndExactItemIDs() throws {
+        let data = Data(#"""
+        {"packing_list_id":"fixture","days":2,"scenes":["casual"],"status":"draft",
+         "items":[{"item_id":"a","day":1,"scene":"casual"},{"item_id":"b","day":1,"scene":"casual"},
+                  {"item_id":"b","day":2,"scene":"casual"},{"item_id":"a","day":2,"scene":"casual"}]}
+        """#.utf8)
+        var list = try JSONDecoder().decode(Wire.PackingListResponse.self, from: data)
+        XCTAssertTrue(list.sharesOneOutfit)
+        list.days = 3
+        XCTAssertFalse(list.sharesOneOutfit)
+        list.days = 2
+        list.items.removeLast()
+        XCTAssertFalse(list.sharesOneOutfit)
+    }
+
     func testTripDaysUseCalendarDateAcrossYearBoundary() {
         XCTAssertEqual(PackingCopy.dayTitle(1, departure: "2026-12-31"), "第 1 天 · 12月31日")
         XCTAssertEqual(PackingCopy.dayTitle(2, departure: "2026-12-31"), "第 2 天 · 1月1日")

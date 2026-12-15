@@ -7,12 +7,14 @@ struct PackingDayPreview: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        let days = min(max(list.days ?? 0, 0), 3)
+        let shared = list.sharesOneOutfit
+        let days = shared ? 1 : min(max(list.days ?? 0, 0), 3)
         VStack(alignment: .leading, spacing: Spacing.control) {
             ForEach(0..<days, id: \.self) { index in
                 let items = list.items.filter { $0.day == index + 1 }
                 HStack(spacing: Spacing.tight) {
-                    Text("第 \(index + 1) 天").font(.subheadline).frame(minWidth: 52, alignment: .leading)
+                    Text(shared ? "\(list.days ?? 0) 天共穿" : "第 \(index + 1) 天")
+                        .font(.subheadline).frame(minWidth: 52, alignment: .leading)
                     if items.isEmpty {
                         Text("还没排出搭配").font(.caption).foregroundStyle(.secondary)
                     }
@@ -24,6 +26,10 @@ struct PackingDayPreview: View {
                     }
                     if items.count > 5 { Text("+\(items.count - 5)").font(.caption) }
                 }
+            }
+            if list.plan?.missingItems?.contains(where: { $0.category == "shoes" }) == true {
+                Label("还缺一双合适的鞋，出发前记得补上。", systemImage: "shoe.2")
+                    .font(.footnote).foregroundStyle(Color.secondaryLabel)
             }
         }
     }
