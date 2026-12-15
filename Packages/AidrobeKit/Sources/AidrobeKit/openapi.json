@@ -5637,7 +5637,7 @@
       "description": "`4091 STATE_CONFLICT`; `data.reason` is `daily_budget_exhausted` (the per-user daily try-on budget is spent, `ENABLE_COST_GUARD`) or `retry_budget_exhausted` (this generation has used its bounded retry allowance and will not be re-attempted). Both are retryable states for the client, on different horizons: tomorrow, and never for this preview."
      },
      "503": {
-      "description": "`ENABLE_V3_STATIC_TRYON` is off."
+      "description": "Static try-on is disabled or the production provider is unavailable."
      },
      "422": {
       "description": "Validation Error",
@@ -7143,7 +7143,7 @@
      "ask"
     ],
     "summary": "Ask Feedback",
-    "description": "BE#86 — record a feedback signal against an Ask session.\n\nLoads the AskSession and enforces ownership (404 on missing or foreign —\nnever reveals existence). Writes a RecommendationEvent with source\n\"ask_feedback\" so the event stream accumulates per-session signals.\nIdempotent: repeated calls append new events (same as Today feedback).",
+    "description": "BE#86 — record a feedback signal against an Ask session.\n\nLoads the AskSession and enforces ownership (404 on missing or foreign —\nnever reveals existence). Writes a RecommendationEvent with source\n\"ask_feedback\" so the event stream accumulates per-session signals.\nAppend-only: repeated calls append new events (same as Today feedback).",
     "operationId": "ask_feedback_v1_ask__ask_session_id__feedback_post",
     "parameters": [
      {
@@ -7514,6 +7514,17 @@
      },
      "trip_intent": {
       "$ref": "#/components/schemas/AskTripIntent"
+     },
+     "weather_contexts": {
+      "items": {
+       "$ref": "#/components/schemas/AskWeatherContext"
+      },
+      "type": "array",
+      "title": "Weather Contexts"
+     },
+     "failure_reason": {
+      "type": "string",
+      "title": "Failure Reason"
      }
     },
     "type": "object",
@@ -7594,6 +7605,13 @@
      "trip_intent": {
       "$ref": "#/components/schemas/AskTripIntent"
      },
+     "weather_contexts": {
+      "items": {
+       "$ref": "#/components/schemas/AskWeatherContext"
+      },
+      "type": "array",
+      "title": "Weather Contexts"
+     },
      "question": {
       "type": "string",
       "title": "Question"
@@ -7620,6 +7638,10 @@
       "type": "string",
       "format": "date-time",
       "title": "Created At"
+     },
+     "failure_reason": {
+      "type": "string",
+      "title": "Failure Reason"
      }
     },
     "type": "object",
@@ -7797,6 +7819,13 @@
      "trip_intent": {
       "$ref": "#/components/schemas/AskTripIntent"
      },
+     "weather_contexts": {
+      "items": {
+       "$ref": "#/components/schemas/AskWeatherContext"
+      },
+      "type": "array",
+      "title": "Weather Contexts"
+     },
      "used": {
       "items": {
        "$ref": "#/components/schemas/AskToolUse"
@@ -7888,6 +7917,23 @@
      "duration_days": {
       "type": "integer",
       "title": "Duration Days"
+     },
+     "destination": {
+      "type": "string",
+      "title": "Destination"
+     },
+     "departure_date": {
+      "type": "string",
+      "format": "date",
+      "title": "Departure Date"
+     },
+     "scene": {
+      "type": "string",
+      "title": "Scene"
+     },
+     "single_outfit": {
+      "type": "boolean",
+      "title": "Single Outfit"
      }
     },
     "type": "object",
@@ -7896,6 +7942,64 @@
     ],
     "title": "AskTripIntent",
     "description": "BE#115 — present only when the structured answer detected a multi-day\ntrip question; the FE uses it to offer the packing-list handoff."
+   },
+   "AskWeatherContext": {
+    "properties": {
+     "date": {
+      "type": "string",
+      "format": "date",
+      "title": "Date"
+     },
+     "location_name": {
+      "type": "string",
+      "maxLength": 120,
+      "minLength": 1,
+      "title": "Location Name"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "daily_forecast",
+       "current"
+      ],
+      "title": "Kind"
+     },
+     "temperature_c": {
+      "type": "number",
+      "title": "Temperature C"
+     },
+     "condition": {
+      "type": "string",
+      "maxLength": 40,
+      "title": "Condition"
+     },
+     "rain_probability": {
+      "type": "number",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Rain Probability"
+     },
+     "feels_like_c": {
+      "type": "number",
+      "title": "Feels Like C"
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 240,
+      "title": "Summary"
+     }
+    },
+    "type": "object",
+    "required": [
+     "date",
+     "location_name",
+     "kind",
+     "temperature_c",
+     "condition",
+     "rain_probability"
+    ],
+    "title": "AskWeatherContext",
+    "description": "Structured weather evidence used by one Ask answer; never reconstructed from prose."
    },
    "AuthTokenResponse": {
     "properties": {
@@ -9022,13 +9126,17 @@
      },
      "expected_revision": {
       "type": "integer",
-      "minimum": 1.0,
+      "minimum": 0.0,
       "title": "Expected Revision"
      },
      "request_id": {
       "type": "string",
       "format": "uuid",
       "title": "Request Id"
+     },
+     "single_outfit": {
+      "type": "boolean",
+      "title": "Single Outfit"
      }
     },
     "type": "object",
@@ -10242,6 +10350,19 @@
      "confidence": {
       "type": "string",
       "title": "Confidence"
+     },
+     "confidence_score": {
+      "type": "number",
+      "title": "Confidence Score"
+     },
+     "evidence_count": {
+      "type": "integer",
+      "title": "Evidence Count"
+     },
+     "last_observed_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Last Observed At"
      },
      "created_at": {
       "type": "string",

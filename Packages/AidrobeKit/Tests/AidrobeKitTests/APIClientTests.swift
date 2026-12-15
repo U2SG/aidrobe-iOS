@@ -401,6 +401,18 @@ private func makeClient(
         #expect(tokens.expiresIn == 60)
     }
 
+    @Test func decodesDateOnlyWeatherContext() throws {
+        let weather = try JSONCoding.decoder.decode(Wire.AskWeatherContext.self, from: Data("""
+        {"date":"2026-12-08","location_name":"上海","kind":"daily_forecast",
+         "temperature_c":16,"condition":"小雨","rain_probability":0.8,"feels_like_c":14,
+         "summary":"上海 · 12月8日预报 · 小雨 16°C"}
+        """.utf8))
+        #expect(weather.locationName == "上海")
+        #expect(weather.temperatureC == 16)
+        #expect(weather.rainProbability == 0.8)
+        #expect(weather.date == "2026-12-08")
+    }
+
     @Test(arguments: [
         "2026-11-13T10:00:00Z",
         "2026-11-13T10:00:00.123Z",

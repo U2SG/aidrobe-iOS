@@ -311,7 +311,7 @@ private struct TodayPage: View {
                 .accessibilityLabel("搭配图片操作")
             }
             if model.generatingOutfits.contains(id) {
-                ProgressView("正在更新整套图…")
+                ProgressView(model.outfitImageProgressText(for: id))
                     .font(.footnote)
             }
             if let issue = model.outfitImageIssues[id] {
@@ -320,7 +320,7 @@ private struct TodayPage: View {
                     .foregroundStyle(Color.secondaryLabel)
             }
         } else if model.generatingOutfits.contains(id) {
-            ProgressView("正在准备整套搭配图…")
+            ProgressView(model.outfitImageProgressText(for: id))
                 .font(.footnote)
         } else {
             let issue = model.outfitImageIssues[id]

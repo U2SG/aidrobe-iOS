@@ -39,3 +39,7 @@ Unlike the backend / RN repos, local build, unit tests and simulator runs are ex
 - A view whose content can be empty must not hang `.task` on a `Group` (it attaches to nothing); use a `ZStack`.
 - Dates from the API (`recommendation_date`, `last_worn`) are calendar days: never derive "today" from an ISO8601 format of `Date.now` (that is UTC).
 - Prefer system controls (TabView/Tab, NavigationStack, sheets with detents, Menu, PhotosPicker, ShareLink, SignInWithAppleButton, Swift Charts) tinted with brand tokens.
+
+## Current Agent / AG UI development
+
+For Agent, Designer, memory and Ask execution work, follow `docs/AGENT-DEVELOPMENT-CURRENT.md` as the only active development-line entry point. Historical branch names and previous plans are provenance, not alternate backlogs.

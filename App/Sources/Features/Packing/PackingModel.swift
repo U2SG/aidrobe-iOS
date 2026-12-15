@@ -13,9 +13,61 @@ enum PackingCopy {
         scenes.first { $0.key == key.lowercased() }?.title ?? "日常"
     }
 
+    static func dayScenes(_ scenes: [String], days: Int) -> [String] {
+        let count = max(0, min(days, 90))
+        let choices = scenes.isEmpty ? ["casual"] : scenes
+        return (0..<count).map { choices[$0 % choices.count] }
+    }
+
+    static func resizedSchedule(_ scenes: [String], days: Int) -> [String] {
+        let count = max(0, min(days, 90))
+        return Array(scenes.prefix(count)) + Array(repeating: "casual", count: max(0, count - scenes.count))
+    }
+
+    /// The wire date is a calendar day in the user's locale, never a UTC instant.
+    static func departure(_ day: String?, now: Date = .now) -> Date? {
+        guard let day else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        guard let date = formatter.date(from: day), formatter.string(from: date) == day,
+              date >= Calendar.current.startOfDay(for: now) else { return nil }
+        return date
+    }
+
+    static func dayTitle(_ day: Int, departure: String?) -> String {
+        guard let departure else { return "第 \(day) 天" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let start = formatter.date(from: departure),
+              let date = calendar.date(byAdding: .day, value: day - 1, to: start) else { return "第 \(day) 天" }
+        let parts = calendar.dateComponents([.month, .day], from: date)
+        return "第 \(day) 天 · \(parts.month ?? 0)月\(parts.day ?? 0)日"
+    }
+
     static func title(_ list: Wire.PackingListResponse) -> String {
         guard let destination = list.destination, !destination.isEmpty else { return "这趟出门" }
         return "去\(destination)"
+    }
+
+    /// Only expose the planner's reasons when they still match the saved
+    /// checklist. An edited list is authoritative even if an old plan survives
+    /// a malformed response or a stale local snapshot.
+    static func dayReasons(_ list: Wire.PackingListResponse, day: Int) -> [String] {
+        let rows = list.items.filter { $0.day == day }
+        guard !rows.isEmpty,
+              let outfit = list.plan?.dailyOutfits?.first(where: { $0.day == day }),
+              rows.allSatisfy({ $0.scene == outfit.occasion }),
+              Set(rows.map(\.itemId)) == Set(outfit.itemIds) else { return [] }
+        return outfit.reasoning
     }
 
     /// "3 天 · 11月20日出发 · 休闲、商务"
@@ -23,7 +75,11 @@ enum PackingCopy {
         var parts: [String] = []
         if let days = list.days { parts.append("\(days) 天") }
         if let day = Garment.day(list.departureDate) { parts.append("\(day)出发") }
-        if !list.scenes.isEmpty { parts.append(list.scenes.map(scene).joined(separator: "、")) }
+        let occasions = list.scenes.reduce(into: [String]()) { result, key in
+            let label = scene(key)
+            if !result.contains(label) { result.append(label) }
+        }
+        if !occasions.isEmpty { parts.append(occasions.joined(separator: "、")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -42,9 +98,25 @@ struct PackingDesignSource: Identifiable {
     let revision: Int
 
     var id: String { conversationID }
+
+    static func ask(_ conversationID: String?, revision: Int?) -> Self? {
+        guard let conversationID, !conversationID.isEmpty else { return nil }
+        return Self(conversationID: conversationID, revision: revision ?? 0)
+    }
 }
 
 extension Wire.PackingListResponse {
+    var sharesOneOutfit: Bool {
+        guard let days, (2...90).contains(days), !items.isEmpty else { return false }
+        let grouped = Dictionary(grouping: items, by: \.day)
+        guard grouped.count == days, let first = grouped[1], !first.isEmpty else { return false }
+        let ids = Set(first.map(\.itemId))
+        return (2...days).allSatisfy { day in
+            guard let rows = grouped[day] else { return false }
+            return Set(rows.map(\.itemId)) == ids
+        }
+    }
+
     /// Unique garments in first-use order. The list stores one row per day a
     /// piece is worn; it counts as packed only when every row says so.
     var pieces: [PackingPiece] {
@@ -145,7 +217,9 @@ final class PackingModel {
             guard isCurrent else { return nil }
             switch (error.status, error.reason) {
             case (422, "packing_scene_mismatch"):
-                notice = "这套搭配不适合第一天的场合。可以调整行程场合，或回到对话换一套。"
+                notice = "行程里没有与这套搭配匹配的场合。可以调整每日场合，或回到对话换一套。"
+            case (422, "packing_date_scene_mismatch"):
+                notice = "已保存搭配的日期与当天行程场合不一致。请调整该日场合，或回到对话修改搭配。"
             case (422, "packing_season_mismatch"):
                 notice = "这套搭配不适合出发时的季节。可以调整出发日期，或回到对话换一套。"
             case (409, "packing_request_conflict"):
@@ -185,10 +259,10 @@ final class PackingModel {
             guard isCurrent, let current = lists.firstIndex(where: { $0.packingListId == listID }) else { return }
             unsaved.remove(listID)
             do {
-                var saved = try await api.send(Endpoints.updatePackingList(listID, items: lists[current].items))
+                let saved = try await api.send(Endpoints.updatePackingList(listID, items: lists[current].items))
                 guard isCurrent else { return }
-                // Keep the plan we already have if the update response leaves it out.
-                if saved.plan == nil { saved.plan = confirmed.plan }
+                // The server is authoritative. A cleared plan must stay cleared
+                // even if a concurrent edit changed the actual checklist.
                 confirmed = saved
                 // Newer ticks are still only local; don't overwrite them with this response.
                 if !unsaved.contains(listID), let latest = lists.firstIndex(where: { $0.packingListId == listID }) {

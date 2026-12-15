@@ -5,6 +5,11 @@ public protocol HTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
 }
 
+/// Opens a long-lived HTTP byte stream (SSE or length-prefixed Protobuf).
+public protocol HTTPStreamingTransport: Sendable {
+    func stream(_ request: URLRequest) async throws -> (AsyncThrowingStream<Data, any Error>, HTTPURLResponse)
+}
+
 public struct URLSessionTransport: HTTPTransport {
     private let session: URLSession
 
@@ -16,6 +21,162 @@ public struct URLSessionTransport: HTTPTransport {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http)
+    }
+}
+
+/// Delivers raw network `Data` chunks as soon as `URLSession` receives them (no buffering delay),
+/// and cancels the underlying `URLSessionDataTask` immediately when the stream terminates.
+public final class URLSessionStreamingTransport: HTTPStreamingTransport, @unchecked Sendable {
+    private let configuration: URLSessionConfiguration
+
+    public init(configuration: URLSessionConfiguration = .default) {
+        self.configuration = configuration
+    }
+
+    public func stream(_ request: URLRequest) async throws -> (AsyncThrowingStream<Data, any Error>, HTTPURLResponse) {
+        let bridge = StreamTaskBridge(configuration: configuration)
+        return try await bridge.start(request: request)
+    }
+}
+
+private final class StreamTaskBridge: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let configuration: URLSessionConfiguration
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var responseContinuation: CheckedContinuation<(AsyncThrowingStream<Data, any Error>, HTTPURLResponse), any Error>?
+    private var streamContinuation: AsyncThrowingStream<Data, any Error>.Continuation?
+    private var bufferedChunks: [Data] = []
+    private var finishedBeforeStreamAttached: (ended: Bool, error: (any Error)?) = (false, nil)
+    private var hasResponded = false
+
+    init(configuration: URLSessionConfiguration) {
+        self.configuration = configuration
+    }
+
+    func start(request: URLRequest) async throws -> (AsyncThrowingStream<Data, any Error>, HTTPURLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.withLock {
+                    responseContinuation = continuation
+                    let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+                    self.session = session
+                    let task = session.dataTask(with: request)
+                    self.task = task
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            cancelUnderlyingTask()
+        }
+    }
+
+    private func cancelUnderlyingTask() {
+        let (taskToCancel, sessionToInvalidate, pendingResponse) = lock.withLock {
+            let t = task
+            let s = session
+            let r = responseContinuation
+            responseContinuation = nil
+            streamContinuation = nil
+            task = nil
+            session = nil
+            return (t, s, r)
+        }
+        taskToCancel?.cancel()
+        sessionToInvalidate?.invalidateAndCancel()
+        pendingResponse?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            let pending = lock.withLock { () -> CheckedContinuation<(AsyncThrowingStream<Data, any Error>, HTTPURLResponse), any Error>? in
+                let r = responseContinuation
+                responseContinuation = nil
+                return r
+            }
+            pending?.resume(throwing: URLError(.badServerResponse))
+            session.invalidateAndCancel()
+            return
+        }
+
+        let stream = AsyncThrowingStream<Data, any Error> { continuation in
+            continuation.onTermination = { [weak self] _ in
+                self?.cancelUnderlyingTask()
+            }
+            let replay: ([Data], (ended: Bool, error: (any Error)?)) = lock.withLock {
+                streamContinuation = continuation
+                let chunks = bufferedChunks
+                bufferedChunks.removeAll()
+                let done = finishedBeforeStreamAttached
+                return (chunks, done)
+            }
+            for chunk in replay.0 {
+                continuation.yield(chunk)
+            }
+            if replay.1.ended {
+                continuation.finish(throwing: replay.1.error)
+            }
+        }
+
+        let pending = lock.withLock { () -> CheckedContinuation<(AsyncThrowingStream<Data, any Error>, HTTPURLResponse), any Error>? in
+            hasResponded = true
+            let r = responseContinuation
+            responseContinuation = nil
+            return r
+        }
+        completionHandler(.allow)
+        pending?.resume(returning: (stream, http))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        let cont: AsyncThrowingStream<Data, any Error>.Continuation? = lock.withLock {
+            if let cont = streamContinuation {
+                return cont
+            }
+            bufferedChunks.append(data)
+            return nil
+        }
+        cont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let mappedError: (any Error)?
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            mappedError = CancellationError()
+        } else {
+            mappedError = error
+        }
+
+        let (pendingResponse, cont) = lock.withLock { () -> (
+            CheckedContinuation<(AsyncThrowingStream<Data, any Error>, HTTPURLResponse), any Error>?,
+            AsyncThrowingStream<Data, any Error>.Continuation?
+        ) in
+            let r = responseContinuation
+            let c = streamContinuation
+            responseContinuation = nil
+            streamContinuation = nil
+            if !hasResponded {
+                finishedBeforeStreamAttached = (true, mappedError)
+            } else if c == nil {
+                finishedBeforeStreamAttached = (true, mappedError)
+            }
+            self.task = nil
+            self.session = nil
+            return (r, c)
+        }
+        if let pendingResponse {
+            pendingResponse.resume(throwing: mappedError ?? URLError(.unknown))
+        } else if let cont {
+            cont.finish(throwing: mappedError)
+        }
+        session.finishTasksAndInvalidate()
     }
 }
 
@@ -62,6 +223,129 @@ public actor APIClient {
 
     public func setCorrelationID(_ id: String?) {
         correlationID = id
+    }
+
+    public nonisolated var apiBaseURL: URL { environment.apiBaseURL }
+    public nonisolated var appEnvironment: AppEnvironment { environment }
+
+    /// Sends a pre-built request with Bearer / dev auth and single-flight 401 refresh,
+    /// returning the raw `(Data, HTTPURLResponse)` without unwrapping legacy envelopes.
+    public func sendRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let session = tokens.snapshot
+        let authorized = authorize(request, accessToken: session.tokens?.accessToken)
+        let (data, response) = try await executeRaw(authorized)
+        try requireSession(session)
+
+        if response.statusCode == 401 {
+            let refreshed = try await handleUnauthorized(data: data, session: session, isAuthEndpoint: false)
+            guard let accessToken = refreshed.tokens?.accessToken else { throw CancellationError() }
+            let retryRequest = authorize(request, accessToken: accessToken)
+            let (retryData, retryResponse) = try await executeRaw(retryRequest)
+            try requireSession(refreshed)
+            if retryResponse.statusCode == 401 {
+                try expireSession(.expired, ifCurrent: refreshed)
+                throw APIError.unauthorized(deactivated: false)
+            }
+            return (retryData, retryResponse)
+        }
+        return (data, response)
+    }
+
+    /// Opens an authorized streaming HTTP request with single-flight 401 refresh.
+    public func openStream(
+        _ request: URLRequest,
+        via streamingTransport: any HTTPStreamingTransport
+    ) async throws -> (AsyncThrowingStream<Data, any Error>, HTTPURLResponse) {
+        let session = tokens.snapshot
+        let authorized = authorize(request, accessToken: session.tokens?.accessToken)
+        let (stream, response) = try await executeStream(authorized, via: streamingTransport)
+        try requireSession(session)
+
+        if response.statusCode == 401 {
+            let errorData = try await collectStreamBody(stream)
+            let refreshed = try await handleUnauthorized(data: errorData, session: session, isAuthEndpoint: false)
+            guard let accessToken = refreshed.tokens?.accessToken else { throw CancellationError() }
+            let retryRequest = authorize(request, accessToken: accessToken)
+            let (retryStream, retryResponse) = try await executeStream(retryRequest, via: streamingTransport)
+            try requireSession(refreshed)
+            if retryResponse.statusCode == 401 {
+                try expireSession(.expired, ifCurrent: refreshed)
+                throw APIError.unauthorized(deactivated: false)
+            }
+            return (retryStream, retryResponse)
+        }
+        return (stream, response)
+    }
+
+    private func authorize(_ base: URLRequest, accessToken: String?) -> URLRequest {
+        var request = base
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+        request.setValue(nil, forHTTPHeaderField: "X-User-Id")
+        if let accessToken {
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        } else if environment.allowsDevLogin, let devUserID = environment.devUserID {
+            request.setValue(devUserID, forHTTPHeaderField: "X-User-Id")
+        }
+        if let correlationID, request.value(forHTTPHeaderField: "X-Correlation-Id") == nil {
+            request.setValue(correlationID, forHTTPHeaderField: "X-Correlation-Id")
+        }
+        return request
+    }
+
+    private func executeRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await transport.send(request)
+        } catch let error as URLError {
+            throw APIError.network(error.code)
+        }
+    }
+
+    private func executeStream(
+        _ request: URLRequest,
+        via streamingTransport: any HTTPStreamingTransport
+    ) async throws -> (AsyncThrowingStream<Data, any Error>, HTTPURLResponse) {
+        do {
+            return try await streamingTransport.stream(request)
+        } catch let error as URLError {
+            throw APIError.network(error.code)
+        }
+    }
+
+    private func collectStreamBody(_ stream: AsyncThrowingStream<Data, any Error>) async throws -> Data {
+        var data = Data()
+        for try await chunk in stream {
+            data.append(chunk)
+            if data.count > 64 * 1024 { break }
+        }
+        return data
+    }
+
+    private func handleUnauthorized(
+        data: Data,
+        session: TokenStore.Snapshot,
+        isAuthEndpoint: Bool
+    ) async throws -> TokenStore.Snapshot {
+        let message = Self.errorFields(in: data).message ?? ""
+        if message.localizedCaseInsensitiveContains("deactivated") {
+            try expireSession(.deactivated, ifCurrent: session)
+            throw APIError.unauthorized(deactivated: true)
+        }
+        guard !isAuthEndpoint, session.tokens != nil else {
+            if session.tokens != nil { try expireSession(.expired, ifCurrent: session) }
+            throw APIError.unauthorized(deactivated: false)
+        }
+        let refreshed: TokenStore.Snapshot
+        do {
+            refreshed = try await refreshTokens(from: session)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try requireSession(session)
+            try expireSession(.expired, ifCurrent: session)
+            throw APIError.unauthorized(deactivated: false)
+        }
+        try requireSession(refreshed)
+        return refreshed
     }
 
     public func send<Response>(_ endpoint: Endpoint<Response>) async throws -> Response {

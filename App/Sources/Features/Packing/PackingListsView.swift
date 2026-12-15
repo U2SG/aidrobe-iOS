@@ -142,19 +142,28 @@ struct NewTripSheet: View {
     @State private var days: Int
     @State private var hasDate = false
     @State private var departure = Date.now
-    @State private var scenes: Set<String> = ["casual"]
+    @State private var dayScenes: [String]
+    @State private var singleOutfit: Bool
     @State private var weather = ""
     @State private var lastRequest: Wire.CreatePackingListRequest?
     @State private var requestID = UUID().uuidString
 
     init(
         model: PackingModel, source: PackingDesignSource? = nil,
-        suggestedDays: Int? = nil, onCreated: @escaping (String) -> Void
+        intent: Wire.AskTripIntent? = nil, onCreated: @escaping (String) -> Void
     ) {
         self.model = model
         self.source = source
         self.onCreated = onCreated
-        _days = State(initialValue: suggestedDays.map { min(14, max(1, $0)) } ?? 3)
+        let initialDays = intent?.durationDays.map { min(90, max(1, $0)) } ?? 3
+        let date = PackingCopy.departure(intent?.departureDate)
+        _destination = State(initialValue: intent?.destination ?? "")
+        _hasDate = State(initialValue: date != nil)
+        _departure = State(initialValue: date ?? .now)
+        let scene = PackingCopy.scenes.first { $0.key == intent?.scene }?.key ?? "casual"
+        _days = State(initialValue: initialDays)
+        _singleOutfit = State(initialValue: intent?.singleOutfit == true && (source?.revision ?? 0) == 0)
+        _dayScenes = State(initialValue: Array(repeating: scene, count: initialDays))
     }
 
     var body: some View {
@@ -162,28 +171,39 @@ struct NewTripSheet: View {
             Form {
                 Section {
                     TextField("去哪里（可以不填）", text: $destination)
-                    Stepper("去 \(days) 天", value: $days, in: 1...14)
+                    Stepper("去 \(days) 天", value: $days, in: 1...90)
                     Toggle("定了出发日期", isOn: $hasDate.animation())
                     if hasDate {
-                        DatePicker("出发", selection: $departure, in: Date.now..., displayedComponents: .date)
+                        DatePicker("出发", selection: $departure, in: Calendar.current.startOfDay(for: .now)..., displayedComponents: .date)
                     }
                 }
                 Section {
-                    FlowLayout {
-                        ForEach(PackingCopy.scenes, id: \.key) { scene in
-                            Chip(title: scene.title, isSelected: scenes.contains(scene.key)) {
-                                scenes.formSymmetricDifference([scene.key])
+                    if days > 1 && (source?.revision ?? 0) == 0 {
+                        Toggle("全程穿同一套", isOn: $singleOutfit)
+                    }
+                    ForEach(0..<(singleOutfit ? 1 : dayScenes.count), id: \.self) { index in
+                        Picker(
+                            singleOutfit ? "全程场合" : PackingCopy.dayTitle(
+                                index + 1, departure: hasDate ? PackingModel.calendarDay(departure) : nil
+                            ),
+                            selection: $dayScenes[index]
+                        ) {
+                            ForEach(PackingCopy.scenes, id: \.key) { scene in
+                                Text(scene.title).tag(scene.key)
                             }
                         }
+                        .accessibilityIdentifier("packing.dayScene.\(index + 1)")
                     }
-                    .padding(.vertical, 4)
                 } header: {
-                    Text("会有哪些场合")
+                    Text(singleOutfit ? "出行场合" : "每天的场合")
                 } footer: {
-                    Text("每天轮流按这些场合来搭。")
+                    Text(singleOutfit ? "只选一套衣物，清单里每件只计一次。" : "按日期安排场合，已保存的搭配会保留在对应日期。")
                 }
-                Section("那边的天气") {
-                    TextField("比如：冷、有雨（可以不填）", text: $weather)
+                Section("预计天气") {
+                    TextField("比如：4度、无雨（可以不填）", text: $weather)
+                    Text("优先参考可用的目的地预报；没有预报的日期使用这里填写的条件。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -200,11 +220,16 @@ struct NewTripSheet: View {
                         ProgressView()
                     } else {
                         Button("排出来", action: submit)
-                            .disabled(scenes.isEmpty)
+                            .accessibilityIdentifier("packing.submit")
+                            .disabled(dayScenes.count != days)
                     }
                 }
             }
             .toast(Binding(get: { model.notice }, set: { model.notice = $0 }))
+            .onChange(of: days) { _, count in
+                if count == 1 { singleOutfit = false }
+                dayScenes = PackingCopy.resizedSchedule(dayScenes, days: count)
+            }
         }
         .presentationDetents([.large])
         .interactiveDismissDisabled(model.isCreating)
@@ -216,10 +241,11 @@ struct NewTripSheet: View {
         var request = Wire.CreatePackingListRequest(
             destination: place.isEmpty ? nil : place,
             days: days,
-            scenes: PackingCopy.scenes.map(\.key).filter(scenes.contains),
+            scenes: singleOutfit ? Array(dayScenes.prefix(1)) : dayScenes,
             weatherHint: hint.isEmpty ? nil : hint,
             departureDate: hasDate ? PackingModel.calendarDay(departure) : nil
         )
+        if singleOutfit { request.singleOutfit = true }
         if let source {
             request.conversationId = source.conversationID
             request.expectedRevision = source.revision
@@ -231,8 +257,8 @@ struct NewTripSheet: View {
         }
         Task { [request] in
             if let id = await model.create(request) {
-                dismiss()
                 onCreated(id)
+                dismiss()
             }
         }
     }

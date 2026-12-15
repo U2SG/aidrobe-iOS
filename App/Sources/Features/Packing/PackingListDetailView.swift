@@ -1,6 +1,40 @@
 import AidrobeKit
 import SwiftUI
 
+/// A compact preview of the actual saved daily selection, including gaps.
+struct PackingDayPreview: View {
+    let list: Wire.PackingListResponse
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let shared = list.sharesOneOutfit
+        let days = shared ? 1 : min(max(list.days ?? 0, 0), 3)
+        VStack(alignment: .leading, spacing: Spacing.control) {
+            ForEach(0..<days, id: \.self) { index in
+                let items = list.items.filter { $0.day == index + 1 }
+                HStack(spacing: Spacing.tight) {
+                    Text(shared ? "\(list.days ?? 0) 天共穿" : "第 \(index + 1) 天")
+                        .font(.subheadline).frame(minWidth: 52, alignment: .leading)
+                    if items.isEmpty {
+                        Text("还没排出搭配").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(items.prefix(5).enumerated()), id: \.offset) { _, item in
+                        GarmentImage(url: app.wardrobe.imageURL(item.itemId))
+                            .frame(width: 40, height: 49)
+                            .clipShape(.rect(cornerRadius: 6))
+                            .accessibilityLabel(app.wardrobe.item(item.itemId)?.displayName ?? "衣物")
+                    }
+                    if items.count > 5 { Text("+\(items.count - 5)").font(.caption) }
+                }
+            }
+            if list.plan?.missingItems?.contains(where: { $0.category == "shoes" }) == true {
+                Label("还缺一双合适的鞋，出发前记得补上。", systemImage: "shoe.2")
+                    .font(.footnote).foregroundStyle(Color.secondaryLabel)
+            }
+        }
+    }
+}
+
 /// One trip: the garments to bring, grouped by kind and tickable as packed,
 /// then how they are worn day by day and what the wardrobe can't cover.
 struct PackingListDetailView: View {
@@ -33,6 +67,14 @@ struct PackingListDetailView: View {
                     Text(PackingCopy.summary(list))
                         .font(.subheadline)
                         .foregroundStyle(Color.secondaryLabel)
+                    if let summary = list.plan?.weatherSummary {
+                        Text(summary).font(.caption).foregroundStyle(Color.secondaryLabel)
+                    }
+                    if list.stylingRevisionId != nil {
+                        Text("这份清单保留生成时的搭配，不会随对话中的新设计自动更新。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondaryLabel)
+                    }
                 }
                 if pieces.isEmpty {
                     Text("衣橱里的衣服还不够排出这趟行程。先放进几件上装、下装和鞋，再排一次。")
@@ -40,8 +82,8 @@ struct PackingListDetailView: View {
                         .foregroundStyle(Color.secondaryLabel)
                 } else {
                     bring(pieces, packed: packed, list: list)
-                    days(list)
                 }
+                days(list)
                 missing(list)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -114,6 +156,8 @@ struct PackingListDetailView: View {
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: piece.isPacked)
         .accessibilityAddTraits(piece.isPacked ? .isSelected : [])
+        .accessibilityIdentifier("packing.piece.\(piece.itemID.lowercased())")
+        .accessibilityValue(piece.isPacked ? "已装包" : "未装包")
     }
 
     private func wornOn(_ days: [Int], totalDays: Int?) -> String {
@@ -125,27 +169,44 @@ struct PackingListDetailView: View {
 
     @ViewBuilder private func days(_ list: Wire.PackingListResponse) -> some View {
         let byDay = Dictionary(grouping: list.items, by: \.day)
+        let count = max(0, min(list.days ?? (byDay.keys.max() ?? 0), 90))
+        let schedule = PackingCopy.dayScenes(list.scenes, days: count)
         VStack(alignment: .leading, spacing: Spacing.row) {
             SectionHeading(title: "每天怎么穿")
-            ForEach(byDay.keys.sorted(), id: \.self) { day in
+            ForEach(0..<count, id: \.self) { index in
+                let day = index + 1
                 let rows = byDay[day] ?? []
                 VStack(alignment: .leading, spacing: Spacing.tight) {
                     HStack(alignment: .firstTextBaseline, spacing: Spacing.tight) {
-                        Text("第 \(day) 天")
+                        Text(PackingCopy.dayTitle(day, departure: list.departureDate))
                             .font(.display(17, relativeTo: .headline))
                             .foregroundStyle(Color.label)
-                        if let scene = rows.first?.scene {
-                            Text(PackingCopy.scene(scene))
-                                .font(.subheadline)
-                                .foregroundStyle(Color.tertiaryLabel)
-                        }
+                        Text(PackingCopy.scene(rows.first?.scene ?? schedule[index]))
+                            .font(.subheadline)
+                            .foregroundStyle(Color.tertiaryLabel)
                     }
-                    HStack(spacing: Spacing.tight) {
-                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                            GarmentImage(url: app.wardrobe.imageURL(row.itemId))
-                                .frame(width: 64, height: 80)
-                                .background(Color.elevatedBackground, in: .rect(cornerRadius: Radius.tile))
-                                .overlay(RoundedRectangle(cornerRadius: Radius.tile).strokeBorder(Color.separator))
+                    if rows.isEmpty {
+                        Text("当天尚未安排衣物")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondaryLabel)
+                    } else {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: Spacing.tight) {
+                                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                                    GarmentImage(url: app.wardrobe.imageURL(row.itemId))
+                                        .frame(width: 64, height: 80)
+                                        .background(Color.elevatedBackground, in: .rect(cornerRadius: Radius.tile))
+                                        .overlay(RoundedRectangle(cornerRadius: Radius.tile).strokeBorder(Color.separator))
+                                }
+                            }
+                        }
+                        .scrollIndicators(.hidden)
+                        let reasons = PackingCopy.dayReasons(list, day: day)
+                        if !reasons.isEmpty {
+                            Text(reasons.joined(separator: "；"))
+                                .font(.caption)
+                                .foregroundStyle(Color.secondaryLabel)
+                                .accessibilityIdentifier("packing.day.\(day).reasons")
                         }
                     }
                 }
@@ -155,21 +216,20 @@ struct PackingListDetailView: View {
 
     // MARK: Gaps
 
-    /// Kinds the wardrobe has nothing wearable for. The server's reason text is
-    /// not localised, so only the kind is shown.
+    /// The backend returns localized gap and condition descriptions. A
+    /// weather-related check is not proof of a missing item or a reason to buy.
     @ViewBuilder private func missing(_ list: Wire.PackingListResponse) -> some View {
-        let kinds = (list.plan?.missingItems ?? []).map(\.category).reduce(into: [String]()) { unique, kind in
-            if !unique.contains(kind) { unique.append(kind) }
+        let reasons = (list.plan?.missingItems ?? []).map(\.reason).reduce(into: [String]()) { unique, reason in
+            if !unique.contains(reason) { unique.append(reason) }
         }
-        if !kinds.isEmpty {
+        if !reasons.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.control) {
-                SectionHeading(title: "衣橱里还缺")
-                Text(kinds.map(Garment.category).joined(separator: "、"))
-                    .font(.body)
-                    .foregroundStyle(Color.label)
-                Text("这趟有场合用得上，但衣橱里没有能穿的。不一定要买，换个搭法也行。")
-                    .font(.footnote)
-                    .foregroundStyle(Color.tertiaryLabel)
+                SectionHeading(title: "还需确认")
+                ForEach(reasons, id: \.self) { reason in
+                    Text(reason)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondaryLabel)
+                }
             }
         }
     }
