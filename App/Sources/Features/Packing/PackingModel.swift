@@ -24,6 +24,20 @@ enum PackingCopy {
         return Array(scenes.prefix(count)) + Array(repeating: "casual", count: max(0, count - scenes.count))
     }
 
+    /// The wire date is a calendar day in the user's locale, never a UTC instant.
+    static func departure(_ day: String?, now: Date = .now) -> Date? {
+        guard let day else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        guard let date = formatter.date(from: day), formatter.string(from: date) == day,
+              date >= Calendar.current.startOfDay(for: now) else { return nil }
+        return date
+    }
+
     static func dayTitle(_ day: Int, departure: String?) -> String {
         guard let departure else { return "第 \(day) 天" }
         var calendar = Calendar(identifier: .gregorian)
@@ -84,6 +98,11 @@ struct PackingDesignSource: Identifiable {
     let revision: Int
 
     var id: String { conversationID }
+
+    static func ask(_ conversationID: String?, revision: Int?) -> Self? {
+        guard let conversationID, !conversationID.isEmpty else { return nil }
+        return Self(conversationID: conversationID, revision: revision ?? 0)
+    }
 }
 
 extension Wire.PackingListResponse {

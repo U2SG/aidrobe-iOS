@@ -330,11 +330,7 @@ final class AskModel {
         guard accountGeneration == AccountLocalData.generation else { throw CancellationError() }
         let history = try await api.send(Endpoints.askHistory(query: query))
         guard accountGeneration == AccountLocalData.generation else { throw CancellationError() }
-        if query != nil { return history }
-        let shown = Set(entries.compactMap { entry -> String? in
-            if case let .answered(sessionID, _, _) = entry.state { sessionID } else { nil }
-        })
-        return history.filter { !shown.contains($0.askSessionId) && !($0.answer ?? "").isEmpty }
+        return history.filter { !($0.answer ?? "").isEmpty }
     }
 
     func load() async {

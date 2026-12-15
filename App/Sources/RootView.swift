@@ -48,7 +48,7 @@ struct MainTabView: View {
                     .navigationDestination(for: AskToolRoute.self) { route in
                         switch route {
                         case .shopping: ShouldIBuyView()
-                        case .packing: PackingListsView()
+                        case .packing: PackingListsView().toolbar(.visible, for: .navigationBar)
                         }
                     }
                 }
@@ -67,7 +67,7 @@ struct MainTabView: View {
     }
 }
 
-private enum AskToolRoute: Hashable { case shopping, packing }
+enum AskToolRoute: Hashable { case shopping, packing }
 
 /// A row that opens one of the tools under Ask, in the same shape as the
 /// "这一套" list on Today.

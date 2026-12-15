@@ -16,6 +16,8 @@ struct AskView<Tools: View>: View {
     @State private var dismissedInterruptRunID: String?
     @State private var draft = ""
     @State private var tripSheet: AskTripSheetPresentation?
+    @State private var createdTrip: String?
+    @State private var openedTrip: String?
     @State private var shopping: AskShoppingPresentation?
     @State private var purchaseToReveal: (conversationID: String, decisionID: String)?
     @State private var showsHistory = false
@@ -104,6 +106,12 @@ struct AskView<Tools: View>: View {
                     .toolbar(.visible, for: .navigationBar)
             }
         }
+        .navigationDestination(item: $openedTrip) { id in
+            if let model {
+                PackingListDetailView(listID: id, model: model.packing)
+                    .toolbar(.visible, for: .navigationBar)
+            }
+        }
         .sheet(isPresented: $showsHistory) {
             if let model {
                 AskHistorySheet(model: model) { item in
@@ -129,18 +137,21 @@ struct AskView<Tools: View>: View {
             }
         }
         .sheet(item: $tripSheet, onDismiss: {
-            Task { await model?.refreshSavedDesign() }
+            guard let id = createdTrip else { return }
+            createdTrip = nil
+            guard let model, let list = model.packing.list(id),
+                  list.conversationId == nil || list.conversationId == model.conversationID else { return }
+            if model.packingListID == id {
+                scrollPosition.scrollTo(id: AskScrollTarget.packingList(id), anchor: .center)
+            }
+            openedTrip = id
         }) { presentation in
             if let model {
-                NewTripSheet(
-                    model: model.packing, source: presentation.source, suggestedDays: presentation.suggestedDays,
-                    onCreated: { id in
-                        model.didCreatePackingList(id)
-                        if model.packingListID == id {
-                            scrollPosition.scrollTo(id: AskScrollTarget.packingList(id), anchor: .center)
-                        }
-                    }
-                )
+                NewTripSheet(model: model.packing, source: presentation.source, intent: presentation.intent) { id in
+                    guard self.model === model, loadedAccountGeneration == app.accountDataGeneration else { return }
+                    model.didCreatePackingList(id)
+                    createdTrip = id
+                }
             }
         }
         .sheet(item: $shopping, onDismiss: {
@@ -241,6 +252,9 @@ struct AskView<Tools: View>: View {
         durable = nil
         model = nil
         loadedAccountGeneration = nil
+        createdTrip = nil
+        openedTrip = nil
+        tripSheet = nil
         dismissedInterruptRunID = nil
         draft = ""
         attachments = []
@@ -426,20 +440,13 @@ struct AskView<Tools: View>: View {
                                 onStructuredComponentsPresented: { canonical in
                                     durable?.recordStructuredComponentsPresented(entryID: entry.id, canonical: canonical)
                                 },
-                                onTrip: { days in
+                                onTrip: { intent in
                                     isTyping = false
-                                    let source: PackingDesignSource?
-                                    if let styling = entry.styling {
-                                        source = PackingDesignSource(
-                                            conversationID: styling.conversationId, revision: styling.revision
-                                        )
-                                    } else if let conversationID = entry.conversationID ?? model.conversationID,
-                                              let revision = entry.expectedRevision ?? model.expectedRevision {
-                                        source = PackingDesignSource(conversationID: conversationID, revision: revision)
-                                    } else {
-                                        source = nil
-                                    }
-                                    tripSheet = AskTripSheetPresentation(source: source, suggestedDays: days)
+                                    let source = PackingDesignSource.ask(
+                                        entry.styling?.conversationId ?? entry.conversationID ?? model.conversationID,
+                                        revision: entry.styling?.revision ?? entry.expectedRevision ?? model.expectedRevision
+                                    )
+                                    tripSheet = AskTripSheetPresentation(source: source, intent: intent)
                                 }
                             )
                                 .id(item.id)
@@ -607,7 +614,7 @@ struct AskView<Tools: View>: View {
                                     conversationID: styling.conversationId,
                                     revision: model.expectedRevision ?? styling.revision
                                 ),
-                                suggestedDays: model.tripDays
+                                intent: model.entries.last(where: { $0.tripIntent?.isTrip == true })?.tripIntent
                             )
                         }
                     )
@@ -747,6 +754,15 @@ struct AskView<Tools: View>: View {
     /// Keep conversation controls in reach even at the end of a long chat.
     private func conversationControls(_ model: AskModel) -> some View {
         HStack(spacing: Spacing.tight) {
+            if model.hasConversation {
+                NavigationLink(value: AskToolRoute.packing) {
+                    Image(systemName: "suitcase").frame(width: 28, height: 28)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("全部行李清单")
+                .accessibilityIdentifier("ask.packingHistory")
+            }
             Button {
                 isTyping = false
                 showsHistory = true
@@ -819,7 +835,15 @@ struct AskView<Tools: View>: View {
         VStack(alignment: .leading, spacing: Spacing.tight) {
             SectionHeading(title: "已保存的打包清单")
             NavigationLink(value: AskPackingRoute(listID: list.packingListId)) {
-                TripRow(list: list)
+                VStack(alignment: .leading, spacing: Spacing.tight) {
+                    HStack {
+                        TripRow(list: list)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                    PackingDayPreview(list: list)
+                    Text("查看完整清单").font(.subheadline.weight(.medium)).foregroundStyle(Color.accent)
+                }
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("ask.packingList")
@@ -1493,11 +1517,12 @@ struct AskView<Tools: View>: View {
                         focusedGarmentID: durable.focusedGarmentID,
                         isDurableAnswer: true,
                         garmentRowTarget: .pendingGarments,
-                        onTrip: { days in
-                            let source = resolved.styling.map {
-                                PackingDesignSource(conversationID: $0.conversationId, revision: $0.revision)
-                            }
-                            tripSheet = AskTripSheetPresentation(source: source, suggestedDays: days)
+                        onTrip: { intent in
+                            let source = PackingDesignSource.ask(
+                                resolved.styling?.conversationId ?? resolved.conversationID,
+                                revision: resolved.styling?.revision
+                            )
+                            tripSheet = AskTripSheetPresentation(source: source, intent: intent)
                         }
                     )
                 } else {
@@ -1619,6 +1644,9 @@ private struct AskHistorySheet: View {
         } label: {
             HStack(alignment: .top, spacing: Spacing.row) {
                 VStack(alignment: .leading, spacing: Spacing.tight) {
+                    if let id = item.conversationId, id == model.conversationID {
+                        Text("当前对话").font(.caption).foregroundStyle(Color.secondaryLabel)
+                    }
                     Text(item.question).foregroundStyle(Color.label).lineLimit(2)
                     if !request.term.isEmpty, let answer = item.answer, !answer.isEmpty {
                         Text(answer).font(.subheadline).foregroundStyle(Color.secondaryLabel).lineLimit(2)
@@ -1815,7 +1843,7 @@ private struct AskAttachment: Identifiable {
 private struct AskTripSheetPresentation: Identifiable {
     let id = UUID()
     let source: PackingDesignSource?
-    let suggestedDays: Int?
+    let intent: Wire.AskTripIntent?
 }
 
 private struct AskShoppingPresentation: Identifiable {
@@ -2272,7 +2300,7 @@ private struct AskAnswerComponentsView: View {
     let isDurableAnswer: Bool
     let garmentRowTarget: AskScrollTarget?
     var narrativeIdentifier = "ask.answer"
-    let onTrip: (Int?) -> Void
+    let onTrip: (Wire.AskTripIntent) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.row) {
@@ -2306,7 +2334,7 @@ private struct AskAnswerComponentsView: View {
                     }
                 case let .trip(intent):
                     AskTripComponent(intent: intent) {
-                        onTrip(intent.durationDays)
+                        onTrip(intent)
                     }
                 }
             }
@@ -2421,7 +2449,9 @@ private struct AskTripComponent: View {
                         .foregroundStyle(Color.secondaryLabel)
                 }
             }
-            Text("已识别出行需求，可以按行程整理需要带的衣物。")
+            let facts = [intent.destination, Garment.day(intent.departureDate).map { "\($0)出发" }]
+                .compactMap { $0 }.joined(separator: " · ")
+            Text(facts.isEmpty ? "可以补充行程，按天安排衣物。" : facts)
                 .font(.subheadline)
                 .foregroundStyle(Color.secondaryLabel)
             Button("创建行李清单", systemImage: "plus") {
@@ -2455,7 +2485,7 @@ private struct AskEntryView: View {
     var resolutionError: String? = nil
     var onRetryResolution: () -> Void = {}
     var onStructuredComponentsPresented: (Bool) -> Void = { _ in }
-    var onTrip: (Int?) -> Void = { _ in }
+    var onTrip: (Wire.AskTripIntent) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.row) {
@@ -2488,7 +2518,7 @@ private struct AskEntryView: View {
                     styling: entry.styling,
                     needsOutfitUpdate: entry.needsOutfitUpdate,
                     garments: garments,
-                    tripIntent: entry.tripIntent
+                    tripIntent: model.packingAnchorEntryID == entry.id ? nil : entry.tripIntent
                 )
                 AskAnswerComponentsView(
                     composition: composition,

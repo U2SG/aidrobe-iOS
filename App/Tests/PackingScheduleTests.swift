@@ -29,6 +29,25 @@ final class PackingScheduleTests: XCTestCase {
         XCTAssertEqual(PackingCopy.dayReasons(list, day: 1), [])
     }
 
+    @MainActor
+    func testAskTripCarriesDestinationCalendarDayAndPlainConversation() throws {
+        let data = Data(#"""
+        {"is_trip":true,"duration_days":3,"destination":"苏州","departure_date":"2026-12-23","scene":"casual"}
+        """#.utf8)
+        let intent = try JSONDecoder().decode(Wire.AskTripIntent.self, from: data)
+        XCTAssertEqual(intent.destination, "苏州")
+        XCTAssertEqual(intent.durationDays, 3)
+        let date = try XCTUnwrap(PackingCopy.departure(intent.departureDate, now: .distantPast))
+        XCTAssertEqual(PackingModel.calendarDay(date), "2026-12-23")
+        XCTAssertNil(PackingCopy.departure("2026-02-30", now: .distantPast))
+        XCTAssertNil(PackingCopy.departure("2026-12-23", now: .distantFuture))
+        let source = try XCTUnwrap(PackingDesignSource.ask("chat", revision: nil))
+        XCTAssertEqual(source.conversationID, "chat")
+        XCTAssertEqual(source.revision, 0)
+        XCTAssertEqual(PackingDesignSource.ask("design", revision: 4)?.revision, 4)
+        XCTAssertNil(PackingDesignSource.ask(nil, revision: nil))
+    }
+
     func testTripDaysUseCalendarDateAcrossYearBoundary() {
         XCTAssertEqual(PackingCopy.dayTitle(1, departure: "2026-12-31"), "第 1 天 · 12月31日")
         XCTAssertEqual(PackingCopy.dayTitle(2, departure: "2026-12-31"), "第 2 天 · 1月1日")

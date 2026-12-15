@@ -1,6 +1,34 @@
 import AidrobeKit
 import SwiftUI
 
+/// A compact preview of the actual saved daily selection, including gaps.
+struct PackingDayPreview: View {
+    let list: Wire.PackingListResponse
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let days = min(max(list.days ?? 0, 0), 3)
+        VStack(alignment: .leading, spacing: Spacing.control) {
+            ForEach(0..<days, id: \.self) { index in
+                let items = list.items.filter { $0.day == index + 1 }
+                HStack(spacing: Spacing.tight) {
+                    Text("第 \(index + 1) 天").font(.subheadline).frame(minWidth: 52, alignment: .leading)
+                    if items.isEmpty {
+                        Text("还没排出搭配").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(items.prefix(5).enumerated()), id: \.offset) { _, item in
+                        GarmentImage(url: app.wardrobe.imageURL(item.itemId))
+                            .frame(width: 40, height: 49)
+                            .clipShape(.rect(cornerRadius: 6))
+                            .accessibilityLabel(app.wardrobe.item(item.itemId)?.displayName ?? "衣物")
+                    }
+                    if items.count > 5 { Text("+\(items.count - 5)").font(.caption) }
+                }
+            }
+        }
+    }
+}
+
 /// One trip: the garments to bring, grouped by kind and tickable as packed,
 /// then how they are worn day by day and what the wardrobe can't cover.
 struct PackingListDetailView: View {

@@ -7909,6 +7909,19 @@
      "duration_days": {
       "type": "integer",
       "title": "Duration Days"
+     },
+     "destination": {
+      "type": "string",
+      "title": "Destination"
+     },
+     "departure_date": {
+      "type": "string",
+      "format": "date",
+      "title": "Departure Date"
+     },
+     "scene": {
+      "type": "string",
+      "title": "Scene"
      }
     },
     "type": "object",
@@ -9101,7 +9114,7 @@
      },
      "expected_revision": {
       "type": "integer",
-      "minimum": 1.0,
+      "minimum": 0.0,
       "title": "Expected Revision"
      },
      "request_id": {

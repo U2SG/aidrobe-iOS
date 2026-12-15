@@ -149,14 +149,19 @@ struct NewTripSheet: View {
 
     init(
         model: PackingModel, source: PackingDesignSource? = nil,
-        suggestedDays: Int? = nil, onCreated: @escaping (String) -> Void
+        intent: Wire.AskTripIntent? = nil, onCreated: @escaping (String) -> Void
     ) {
         self.model = model
         self.source = source
         self.onCreated = onCreated
-        let initialDays = suggestedDays.map { min(14, max(1, $0)) } ?? 3
+        let initialDays = intent?.durationDays.map { min(90, max(1, $0)) } ?? 3
+        let date = PackingCopy.departure(intent?.departureDate)
+        _destination = State(initialValue: intent?.destination ?? "")
+        _hasDate = State(initialValue: date != nil)
+        _departure = State(initialValue: date ?? .now)
+        let scene = PackingCopy.scenes.first { $0.key == intent?.scene }?.key ?? "casual"
         _days = State(initialValue: initialDays)
-        _dayScenes = State(initialValue: PackingCopy.resizedSchedule([], days: initialDays))
+        _dayScenes = State(initialValue: Array(repeating: scene, count: initialDays))
     }
 
     var body: some View {
@@ -164,10 +169,10 @@ struct NewTripSheet: View {
             Form {
                 Section {
                     TextField("去哪里（可以不填）", text: $destination)
-                    Stepper("去 \(days) 天", value: $days, in: 1...14)
+                    Stepper("去 \(days) 天", value: $days, in: 1...90)
                     Toggle("定了出发日期", isOn: $hasDate.animation())
                     if hasDate {
-                        DatePicker("出发", selection: $departure, in: Date.now..., displayedComponents: .date)
+                        DatePicker("出发", selection: $departure, in: Calendar.current.startOfDay(for: .now)..., displayedComponents: .date)
                     }
                 }
                 Section {
@@ -208,6 +213,7 @@ struct NewTripSheet: View {
                         ProgressView()
                     } else {
                         Button("排出来", action: submit)
+                            .accessibilityIdentifier("packing.submit")
                             .disabled(dayScenes.count != days)
                     }
                 }
@@ -242,8 +248,8 @@ struct NewTripSheet: View {
         }
         Task { [request] in
             if let id = await model.create(request) {
-                dismiss()
                 onCreated(id)
+                dismiss()
             }
         }
     }
